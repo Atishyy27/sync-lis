@@ -454,6 +454,15 @@ test("a client sending far too fast is told once, not left guessing", async (t) 
   assert.equal(guest.msgs("syncReact").length - before, 26, "back to normal a second later");
 });
 
+test("starting voice with several people talking gets every handshake through", async (t) => {
+  const env = await setup(t);
+  const { host, guest } = await watching(env);
+  t.mock.timers.tick(1000);
+  const to = guest.last("syncJoined").meId;
+  for (let i = 0; i < 60; i++) await host.say({ type: "syncSignal", to, data: { candidate: i } });
+  assert.equal(guest.msgs("syncSignal").length, 60);
+});
+
 test("messages that are not objects are ignored", async (t) => {
   const env = await setup(t);
   const { host } = await openRoom(env);

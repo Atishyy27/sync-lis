@@ -34,6 +34,29 @@ const LATE_END_MS = 30000;
 // The extension sends a ping every 20 s from every tab that is in a room, so a
 // connection this quiet has missed two and is dead, whatever the network says.
 const STALE_MS = 50 * 1000;
+
+// Ceilings, set by judgement far above what a group of friends does, so one
+// broken or hostile client cannot spend the relay for everyone else. Whoever
+// meets one is told which.
+const MAX_MESSAGE = 32 * 1024;           // characters; the largest honest message is a voice handshake, a few KB
+const MAX_JOIN_TRIES = 5;                // wrong codes per connection; the extension opens a new one per try
+const MAX_MEMBERS = 50;                  // people in one room
+const MAX_ROOMS_PER_ADDRESS = 30;        // rooms opened from one address...
+const ROOMS_WINDOW_MS = 10 * 60 * 1000;  // ...in this long. A hostel or an office shares one address
+// Messages a second: 25, or 100 for voice handshakes, which come in bursts (about
+// ten for each person already talking) and go to one person instead of the room.
+const BUDGET = 100;
+const costOf = (msg) => (msg && msg.type === "syncSignal" ? 1 : 4);
+
+// What counts as one address. An IPv6 home has a whole /64 to itself.
+function addressKey(ip) {
+  if (!ip || !ip.includes(":")) return ip || "unknown";
+  const [head, tail] = ip.split("::");
+  const groups = head ? head.split(":") : [];
+  const rest = tail ? tail.split(":") : [];
+  while (tail !== undefined && groups.length + rest.length < 8) groups.push("0");
+  return [...groups, ...rest].slice(0, 4).join(":");
+}
 // How long a room nobody is in is kept before it is deleted. A host alone in a
 // room is the normal state while a friend installs the extension, and a wifi
 // blip empties the room for a moment: deleting it at once turned both into
@@ -131,6 +154,9 @@ export class SyncRelay extends DurableObject {
     this.cache = new Map();       // code -> sr, lazily loaded from storage
     this.graceTimers = new Map(); // code -> Timeout (arrival grace)
     this.coalesce = new Map();    // code -> Timeout (position-ping broadcast coalescing)
+    // Addresses are only ever here, in memory: never stored, logged or sent on.
+    this.addresses = new WeakMap(); // ws -> address, until that connection closes
+    this.opened = new Map();        // address -> { since, rooms }
     // No setWebSocketAutoResponse here: the app-level {type:"ping",t} the
     // client sends is answered with a LIVE Date.now() for clock-offset
     // calculation (see webSocketMessage below) — auto-response only replies
@@ -150,7 +176,22 @@ export class SyncRelay extends DurableObject {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
+    this.addresses.set(server, addressKey(request.headers.get("CF-Connecting-IP")));
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  // Counts a new room against the address asking for it; false when it has had
+  // its share. The count is lost when the relay sleeps, which needs ten quiet
+  // seconds from everyone, so it slows abuse down and is not a hard wall.
+  mayOpenRoom(ws) {
+    const now = Date.now();
+    for (const [a, o] of this.opened) if (now - o.since >= ROOMS_WINDOW_MS) this.opened.delete(a);
+    const address = this.addresses.get(ws) || "unknown";
+    const o = this.opened.get(address) || { since: now, rooms: 0 };
+    if (o.rooms >= MAX_ROOMS_PER_ADDRESS) return false;
+    o.rooms++;
+    this.opened.set(address, o);
+    return true;
   }
 
   // Live counts, not stored ones: derived straight from currently-open
@@ -162,7 +203,7 @@ export class SyncRelay extends DurableObject {
     let users = 0;
     for (const ws of this.ctx.getWebSockets()) {
       const a = ws.deserializeAttachment();
-      if (!a) continue;
+      if (!a || !a.roomCode) continue;
       users++;
       rooms.add(a.roomCode);
     }
@@ -473,24 +514,47 @@ ${sr
   // ---------- websocket lifecycle ----------
 
   async webSocketMessage(ws, raw) {
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
+    const now = Date.now();
+    const tooBig = (typeof raw === "string" ? raw.length : raw.byteLength) > MAX_MESSAGE;
+    let msg = null;
+    if (!tooBig) try { msg = JSON.parse(raw); } catch {}
 
-    let att = ws.deserializeAttachment();
+    // What this connection is, kept on the socket so it survives hibernation:
+    // roomCode and memberId once it has joined, when it last spoke, its budget.
+    let att = { ...ws.deserializeAttachment(), seen: now };
+
+    // token-bucket rate limit: a hot-looping client gets dropped messages, not a
+    // broadcast storm amplified to the whole room. Computed from elapsed time
+    // rather than server.js's per-connection setInterval, since a per-socket JS
+    // interval wouldn't survive hibernation either.
+    if (!(now - att.bucketAt < 1000)) { att.bucket = BUDGET; att.bucketAt = now; }
+    const before = att.bucket;
+    att.bucket -= costOf(msg);
+    ws.serializeAttachment(att);
+    // the panel shows a syncNote; before joining, the popup only shows a syncError
+    const refuse = (text) => ws.send(JSON.stringify({ type: att.roomCode ? "syncNote" : "syncError", text }));
+    if (att.bucket < 0) {
+      if (before >= 0) refuse("You are sending too fast, so some of that did not go out.");   // once a second at most
+      return;
+    }
+    if (tooBig) return refuse("That message is too big, so it did not go out.");
+    if (!msg || typeof msg !== "object") return;
 
     if (msg.type === "ping") {
-      ws.send(JSON.stringify({ type: "pong", t: msg.t, now: Date.now() }));
-      if (!att) return;
-      ws.serializeAttachment({ ...att, seen: Date.now() });
-      const sr = await this.getRoom(att.roomCode);
+      ws.send(JSON.stringify({ type: "pong", t: msg.t, now }));
+      const sr = att.roomCode && await this.getRoom(att.roomCode);
       if (sr) await this.dropGhosts(sr);
       return;
     }
 
     if (msg.type === "syncCreate" || msg.type === "syncJoin") {
-      if (att) return; // this socket already joined a room
+      if (att.roomCode) return; // this socket already joined a room
       let sr;
       if (msg.type === "syncCreate") {
+        if (!this.mayOpenRoom(ws)) {
+          ev("rooms_capped");
+          return refuse("Too many new rooms from your network just now. Wait ten minutes and try again.");
+        }
         sr = {
           code: await this.makeCode(),
           nextMemberId: 1,
@@ -512,7 +576,15 @@ ${sr
         sr = await this.getRoom(String(msg.code || "").toUpperCase().trim());
         if (!sr) {
           ev("join_missed", { code: String(msg.code || "").toUpperCase().trim().slice(0, 5) });
-          return ws.send(JSON.stringify({ type: "syncError", text: "No session with that code." }));
+          att.tries = (att.tries || 0) + 1;
+          ws.serializeAttachment(att);
+          if (att.tries < MAX_JOIN_TRIES) return refuse("No session with that code.");
+          refuse("Too many wrong codes. Check the code with your friend and try again.");
+          return ws.close(4001, "too many wrong codes");
+        }
+        if (Object.keys(sr.membersMeta).length >= MAX_MEMBERS) await this.dropGhosts(sr);
+        if (Object.keys(sr.membersMeta).length >= MAX_MEMBERS) {
+          return refuse(`This room is full (${MAX_MEMBERS} people).`);
         }
       }
       delete sr.emptyAt;
@@ -528,7 +600,7 @@ ${sr
       if (!sr.hostId) sr.hostId = memberId;
       // before this socket is tagged, so the first thing it hears is its welcome
       await this.dropGhosts(sr, memberId);
-      att = { roomCode: sr.code, memberId, seen: Date.now() };
+      att = { ...att, roomCode: sr.code, memberId };
       ws.serializeAttachment(att);
       await this.saveRoom(sr);
       if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now() + EMPTY_ROOM_TTL_MS);
@@ -546,22 +618,7 @@ ${sr
       return;
     }
 
-    if (!att) return; // everything below requires an already-joined room
-
-    // token-bucket rate limit: a hot-looping client gets dropped messages,
-    // not a broadcast storm amplified to the whole room. Computed from
-    // elapsed time rather than server.js's per-connection setInterval,
-    // since a per-socket JS interval wouldn't survive hibernation either.
-    const now = Date.now();
-    let bucket = att.bucket ?? 25;
-    let bucketAt = att.bucketAt ?? now;
-    if (now - bucketAt >= 1000) { bucket = 25; bucketAt = now; }
-    if (--bucket < 0) {
-      ws.serializeAttachment({ ...att, bucket, bucketAt, seen: now });
-      return;
-    }
-    att = { ...att, bucket, bucketAt, seen: now };
-    ws.serializeAttachment(att);
+    if (!att.roomCode) return; // everything below requires an already-joined room
 
     const sr = await this.getRoom(att.roomCode);
     if (!sr) return;
@@ -811,7 +868,7 @@ ${sr
     // (no-status / abnormal closure) — which aborted this handler before it
     // ever reached the room cleanup below.
     const att = ws.deserializeAttachment();
-    if (!att) return;
+    if (!att || !att.roomCode) return;
     const sr = await this.getRoom(att.roomCode);
     if (!sr) return;
     const me = sr.membersMeta[att.memberId];
