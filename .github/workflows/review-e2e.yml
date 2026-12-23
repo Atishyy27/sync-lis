@@ -16,12 +16,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the last step reads files of an older commit
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run test:unit
+      - name: The player tests on d90fae6 must fail for every tag
+        run: |
+          mkdir -p "$RUNNER_TEMP/before"
+          git archive d90fae6 extension | tar -x -C "$RUNNER_TEMP/before"
+          EXT_DIR="$RUNNER_TEMP/before/extension" node --test --test-force-exit --test-reporter=tap test/unit/player.test.mjs > old.log 2>&1 || true
+          grep -E "^ *(not )?ok " old.log
+          grep -oE '^test\("\[[a-z ]+\]' test/unit/player.test.mjs | cut -d'"' -f2 | sort -u | while read -r tag; do
+            grep -qF -- "- $tag" <(grep "not ok" old.log) || { echo "$tag passed on the old code"; exit 1; }
+          done
 
   browser:
     runs-on: ubuntu-latest

@@ -48,6 +48,13 @@ async function startRoom(page) {
   return made.code;
 }
 
+const play = (page, from) => page.evaluate((t) => {
+  const a = document.querySelector("audio");
+  a.currentTime = t;
+  return a.play();
+}, from);
+const timeOf = (page) => page.evaluate(() => document.querySelector("audio").currentTime);
+
 try {
   await part("name", async ({ check, open, track }) => {
     const code = await startRoom(await open(A, track));
@@ -99,6 +106,29 @@ try {
     await quiet.locator("#slSaveMe").click();
     check("save closes the sheet", await closed(quiet));
     check("and the room has that name", await until(() => people(code).some((m) => m.name === "Ravi"), 4000), JSON.stringify(people(code)));
+  });
+
+  await part("position", async ({ check, open, track }) => {
+    const pageA = await open(A, track);
+    await play(pageA, 20);
+    const code = await startRoom(pageA);
+    check("the room follows a host who was already playing", await until(() => !room(code).state.paused && room(code).state.time >= 20, 12000), JSON.stringify(room(code).state));
+
+    let lowest = Infinity;
+    const watching = setInterval(async () => { lowest = Math.min(lowest, await timeOf(pageA).catch(() => Infinity)); }, 250);
+    const pageB = await open(B, linkTo(code));
+    await landed(pageB, track);
+    check("the friend starts playing", await until(() => pageB.evaluate(() => !document.querySelector("audio").paused), 15000));
+    await sleep(6000);
+    clearInterval(watching);
+    check("the host is never thrown back when the friend joins", lowest >= 19, `the host went to ${lowest}`);
+    const gap = Math.abs((await timeOf(pageA)) - (await timeOf(pageB)));
+    check("and the friend is where the host is", gap < 2.5, `${gap.toFixed(1)} s apart`);
+
+    const still = await open(A, `${track}&paused`);
+    await still.evaluate(() => { document.querySelector("audio").currentTime = 30; });
+    const quiet = await startRoom(still);
+    check("a host paused in the middle has a room paused in the middle", await until(() => room(quiet).state.paused && Math.abs(room(quiet).state.time - 30) < 1, 12000), JSON.stringify(room(quiet).state));
   });
 } finally {
   for (const b of [A, B, ...others]) await b.ctx.close().catch(() => {});

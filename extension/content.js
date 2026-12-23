@@ -363,6 +363,15 @@
   let wasAd = false;    // was an ad showing the last time sendCmd looked?
   let adEndedAt = 0;    // when isAd() was last seen flip from true to false
 
+  // Whether this player may speak for the room. The room's position is the truth
+  // for whoever arrives, so a page earns this per video: it was level with the
+  // room once, or it put the video on with nobody else there.
+  let settledKey = null;
+  let contentSince = 0;      // when the room moved to this video, as seen here
+  let lastMeId = null;       // a new id for me means the connection was replaced
+  let wasAlone = false;
+  let soloToldAt = 0;
+
   const ui = window.__syncLisUI;
 
   function tell(msg) {
@@ -402,13 +411,56 @@
     return others.length === 0;
   }
 
+  // Stricter than soloRoom(): the relay has said that I am here and nobody else
+  // is. The member list is empty for a moment after a join, which says nothing.
+  function onlyMe() {
+    const members = (room && room.members) || [];
+    return members.length === 1 && members[0].id === room.meId;
+  }
+
+  // Called with every push from the room, before anything acts on it.
+  function noteRoom(hadState, keyBefore) {
+    const key = content && content.key;
+    // the first word from a room, also when this page has been in one before
+    if (!hadState) { settledKey = null; lastMeId = null; }
+    if (key !== keyBefore) {
+      contentSince = Date.now();
+      // Only a change this page saw happen counts. Finding a video already in
+      // the room is an arrival, also in a held room with nobody inside.
+      if (hadState && key && key === reportedKey && onlyMe()) settledKey = key;
+    }
+    if (!room || !(room.members || []).length) return;
+    // Back after a drop. If I was alone before and am alone now, the room only
+    // stood still and I am still right. Otherwise it may have moved without me.
+    if (lastMeId !== null && room.meId !== lastMeId && !(wasAlone && onlyMe())) {
+      settledKey = null;
+      contentSince = Date.now();
+    }
+    lastMeId = room.meId;
+    wasAlone = onlyMe();
+  }
+
+  // Alone, the room has nothing to correct this player against, but it has to
+  // know where the player is: the next person lands on the room's position, and
+  // this player is held to it from then on. A relay starts every video at zero.
+  function tellPosition(localPaused) {
+    const now = Date.now();
+    // for a moment after a change of video the player still reads the last one
+    if (now - contentSince < 3000) return;
+    // every report is a line in the chat, so drift alone does not get many
+    if (now - soloToldAt < (localPaused !== state.paused ? 1500 : 10000)) return;
+    if (sendCmd(localPaused ? "pause" : "play")) soloToldAt = now;
+  }
+
   function onRoomContent() {
     // we are on the room's content already if keys match; otherwise the
     // service worker navigates this tab â€” nothing to do here.
     if (content && adapter.ensureContent) adapter.ensureContent();
   }
 
-  function reconcile() {
+  // `pushed`: called with a state that has just come from the room. Between
+  // pushes `room` may be out of date, and only the relay knows who is here.
+  function reconcile(pushed) {
     if (!state || !adapter.ready()) return;
     if (adapter.isAd()) { adapter.setRate(1); return; }  // hold through ads
     // never fight a seek that's still in flight â€” it's about to become the
@@ -434,10 +486,17 @@
     // Nobody else is in the room: there is no drift to correct, only a
     // network round-trip's worth of lag between our own reported position and
     // our own live one. Correcting against that echo is exactly what was
-    // producing audible seeks and playback-rate wobble while watching alone —
-    // still report play/pause above (kept the room's state right for whoever
-    // joins next), just skip acting on it.
-    if (soloRoom()) { adapter.setRate(1); return; }
+    // producing audible seeks and playback-rate wobble while watching alone.
+    // The room follows this player instead, for whoever joins next.
+    const here = content && content.key && content.key === adapter.key();
+    const level = localPaused === state.paused
+      && Math.abs(adapter.getTime() - expectedTime()) <= adapter.tolerance;
+    if (here && level) settledKey = content.key;
+    if (soloRoom()) {
+      adapter.setRate(1);
+      if (pushed && here && !level && settledKey === content.key && onlyMe()) tellPosition(localPaused);
+      return;
+    }
 
     // A source with no smooth-correction path (canRate:false — today just
     // Spotify) can only fix drift with a hard, audible seek. Its position
@@ -510,9 +569,15 @@
     // is exactly the gap where a stale time reading (Spotify's transport
     // sometimes lags its own track change by a render or two) gets sent.
     if (content && adapter.key() && content.key !== adapter.key()) { counts.dropped++; return; }
+    // Someone who has just arrived is not on the room's position yet, and a page
+    // that starts its player by itself looks like a person pressing play at zero.
+    // The room places them first. Not for ever, or a player that can never get
+    // level would leave its person without controls.
+    if (content && content.key && settledKey !== content.key && Date.now() - contentSince < 10000) { counts.dropped++; return; }
     try {
       port.postMessage({ type: "cmd", action, time: adapter.getTime(), key: content && content.key });
       counts.sent++;
+      return true;
     } catch (e) {
       counts.err = String(e && e.message || e);
     }
@@ -659,14 +724,16 @@
     port = chrome.runtime.connect({ name: "sync-lis" });
     port.onMessage.addListener((msg) => {
       if (msg.type === "state") {
+        const hadState = !!state, keyBefore = content && content.key;
         state = msg.state;
         content = msg.content;
         offset = msg.offset;
         room = msg.room || null;
+        noteRoom(hadState, keyBefore);
         mountUI();
         if (ui) ui.renderRoom(state, content, room, offset);
         paintStatus();
-        reconcile();
+        reconcile(true);
       } else if (msg.type === "history") {
         if (ui) {
           ui.resetStream();
