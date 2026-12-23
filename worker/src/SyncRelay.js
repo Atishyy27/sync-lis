@@ -45,7 +45,8 @@ function labelFor(url) {
 
 function transportTime(sr) {
   const s = sr.state;
-  return s.paused ? s.time : s.time + ((Date.now() - s.at) / 1000) * (s.rate || 1);
+  // `at` lies ahead during the ready countdown: the clock has not started yet
+  return s.paused ? s.time : s.time + (Math.max(0, Date.now() - s.at) / 1000) * (s.rate || 1);
 }
 
 // A member holds the room if their player is buffering, or if the room has
@@ -72,8 +73,11 @@ function applyHolds(sr) {
     sr.heldPlaying = true;
     sr.lastAction = { name: holdingNames(sr)[0] || "someone", action: "buffering", at: Date.now() };
   } else if (!holding && sr.heldPlaying) {
-    sr.state = { paused: false, time: sr.state.time, at: Date.now(), rate: sr.state.rate || 1 };
     sr.heldPlaying = false;
+    // Someone may have pressed play while the room was held. The clock is running
+    // then, and starting it again from where it last stood would throw everyone back.
+    if (!sr.state.paused) return;
+    sr.state = { paused: false, time: sr.state.time, at: Date.now(), rate: sr.state.rate || 1 };
     sr.lastAction = { name: "everyone", action: "back in sync", at: Date.now() };
   }
 }
