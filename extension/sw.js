@@ -14,6 +14,15 @@ const sessions = new Map(); // tabId -> session
 // the room would show the same person twice.
 const joining = new Set();
 
+// A page attaches its port once and keeps it for as long as it is open, through
+// every room the tab is in: leaving one and starting another does not reload
+// the page. So ports belong to the tab, and all its sessions share the one set.
+const tabPorts = new Map(); // tabId -> Set(port)
+function portsOf(tabId) {
+  if (!tabPorts.has(tabId)) tabPorts.set(tabId, new Set());
+  return tabPorts.get(tabId);
+}
+
 // ---------- surviving a stopped worker ----------
 //
 // `sessions` dies with this worker, and Chrome may stop or lose the worker at
@@ -50,7 +59,7 @@ async function restoreSessions() {
       if (!key.startsWith(SAVED)) continue;
       const tabId = Number(key.slice(SAVED.length));
       try { await chrome.tabs.get(tabId); } catch { forget(tabId); continue; }
-      const s = newSession(r.server, r.name);
+      const s = newSession(tabId, r.server, r.name);
       s.code = r.code;
       s.agentKey = r.agentKey;
       sessions.set(tabId, s);
@@ -104,24 +113,31 @@ const ROOM_LINK_RE = /^(https?:\/\/[^/]+)\/r\/([A-Z0-9]{5})\/?$/i;
 // invite page is recognised by joinlink.js from the page itself instead.
 const DEFAULT_RELAY = "https://sync-lis-relay.sync-lis-relay.workers.dev";
 
-function pushToPorts(s) {
-  const msg = {
-    type: "state", state: s.state, content: s.content, offset: s.offset,
-    room: {
-      code: s.code, server: s.server, meId: s.meId, members: s.members,
-      hostId: s.hostId, locked: s.locked, countdownAt: s.countdownAt,
-      lastAction: s.lastAction, queue: s.queue || [],
-    },
-  };
-  for (const port of s.ports) {
-    try { port.postMessage(msg); } catch {}
-  }
-}
+const stateOf = (s) => ({
+  type: "state", state: s.state, content: s.content, offset: s.offset,
+  room: {
+    code: s.code, server: s.server, meId: s.meId, members: s.members,
+    hostId: s.hostId, locked: s.locked, countdownAt: s.countdownAt,
+    lastAction: s.lastAction, queue: s.queue || [],
+  },
+});
+
+const pushToPorts = (s) => relayToPorts(s, stateOf(s));
 
 function relayToPorts(s, msg) {
   for (const port of s.ports) {
     try { port.postMessage(msg); } catch {}
   }
+}
+
+// Everything a page needs to show a room it has not shown yet. The state goes
+// first: it is what mounts the panel, and the conversation needs one to go in.
+function greet(port, s) {
+  try {
+    if (s.state) port.postMessage(stateOf(s));
+    if (s.history && s.history.length) port.postMessage({ type: "history", items: s.history });
+    if (s.reconnecting) port.postMessage(RECONNECTING);
+  } catch {}
 }
 
 // Why a room ended, when it was not the person's own doing. Leaving needs no
@@ -204,9 +220,6 @@ function rejoinLater(tabId, s, server, name) {
     const s2 = sessions.get(tabId);
     if (!again.error && s2 && s2 !== s) {
       stop();
-      // the agent's port outlives the socket; a page that loaded meanwhile has
-      // already attached a port of its own to the new session
-      for (const port of s.ports) s2.ports.add(port);
       // The relay sees a new person who has not arrived on the content yet, and
       // the agent only reports a change, so say it here or everyone keeps
       // reading "waiting for you".
@@ -218,10 +231,12 @@ function rejoinLater(tabId, s, server, name) {
       pushToPorts(s2);
       return;
     }
-    if (again.error === "left") return stop();
     // the join worked but the agent could not be injected: startSession dropped
     // the new session, so nothing else would tell the panel
-    if (sessions.get(tabId) !== s) { stop(); endPorts(s, again.noAgent && WHY.page); return; }
+    if (again.noAgent) { stop(); endPorts(s, WHY.page); return; }
+    // Left, or in another room by now. Whoever did that has told the panel, and
+    // these are the tab's ports: "ended" here would close the new room's panel.
+    if (left()) return stop();
     if (again.gone || attempt >= REJOIN_WAITS_MS.length) {
       stop();
       forget(tabId);
@@ -233,11 +248,11 @@ function rejoinLater(tabId, s, server, name) {
   setTimeout(tryOnce, REJOIN_WAITS_MS[attempt++]);
 }
 
-function newSession(server, name) {
+function newSession(tabId, server, name) {
   return {
     code: null, server, name, ws: { readyState: 3, close() {} },   // no socket yet
     state: null, content: null, offset: 0, members: [],
-    ports: new Set(), agentKey: null, navigatingTo: null, retries: 0, beat: null,
+    ports: portsOf(tabId), agentKey: null, navigatingTo: null, retries: 0, beat: null,
   };
 }
 
@@ -245,7 +260,7 @@ function newSession(server, name) {
 // rejoin that finishes after the person left must not bring the room back.
 function startSession(tabId, server, name, joinMsg, stillWanted) {
   return new Promise((resolve) => {
-    const s = newSession(server, name);
+    const s = newSession(tabId, server, name);
     const ws = new WebSocket(server.replace(/^http/, "ws"));
     s.ws = ws;
     let settled = false;
@@ -289,6 +304,9 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
         }
         sessions.set(tabId, s);
         remember(tabId, s);
+        // a page that was here before this room will not attach again, so it is
+        // told now; one that is back in the same room already shows it
+        const here = prev && prev.code === s.code ? [] : [...s.ports];
         // An MV3 service worker is killed after 30s of inactivity, and killing
         // it takes this WebSocket -- and the whole session -- with it. Sending
         // over the socket resets that idle timer (Chrome 116+), so a quiet
@@ -305,9 +323,12 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
           await injectAgent(tabId);
         } catch {
           ws.close();
-          forget(tabId);
-          return done({ error: "This tab can't play together. Open YouTube, Spotify or Netflix here first.", noAgent: true });
+          // the person may have left, or moved on to another room, meanwhile
+          const ours = sessions.get(tabId) === s;
+          if (ours) forget(tabId);
+          return done({ error: "This tab can't play together. Open YouTube, Spotify or Netflix here first.", noAgent: ours });
         }
+        if (sessions.get(tabId) === s) for (const port of here) greet(port, s);
         if (s.content) followContent(tabId, s);
         done({ code: s.code });
       } else if (msg.type === "syncState") {
@@ -504,23 +525,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "sync-lis" || !port.sender.tab) return;
   const tabId = port.sender.tab.id;
-  let joined = null;
   whenRestored(() => {
-    joined = sessions.get(tabId);
-    if (!joined) {
-      try { port.postMessage({ type: "ended" }); } catch {}
-      return;
-    }
-    joined.ports.add(port);
+    portsOf(tabId).add(port);   // in a room or not: the next one finds it here
+    const s = sessions.get(tabId);
     // A fresh connection — first join, or a reconnect after navigating between
     // synced pages — gets the conversation replayed, not an empty box.
-    if (joined.history && joined.history.length) {
-      try { port.postMessage({ type: "history", items: joined.history }); } catch {}
-    }
-    if (joined.state) pushToPorts(joined);
-    if (joined.reconnecting) {
-      try { port.postMessage(RECONNECTING); } catch {}
-    }
+    if (s) return greet(port, s);
+    try { port.postMessage({ type: "ended" }); } catch {}
   });
 
   const RELAY = {
@@ -545,7 +556,6 @@ chrome.runtime.onConnect.addListener((port) => {
   // both listeners are added now, not after the restore: a port drops what
   // arrives while nobody is listening, and a Leave must not get lost
   port.onMessage.addListener((m) => whenRestored(() => {
-    if (!joined) return;
     // Resolve the CURRENT session every time. A reconnect swaps in a new
     // session object, and a handler closed over the old one would keep
     // checking a dead socket — the agent would still receive state while
@@ -586,9 +596,7 @@ chrome.runtime.onConnect.addListener((port) => {
     }
   }));
   port.onDisconnect.addListener(() => whenRestored(() => {
-    if (joined) joined.ports.delete(port);
-    const cur = sessions.get(tabId);
-    if (cur) cur.ports.delete(port);
+    portsOf(tabId).delete(port);
   }));
 });
 
@@ -616,6 +624,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => whenRestored(() => {
+  tabPorts.delete(tabId);
   const s = sessions.get(tabId);
   if (!s) return;
   forget(tabId);

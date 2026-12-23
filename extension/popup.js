@@ -32,7 +32,20 @@ function paintFaces() {
   }
 }
 
-$("createBtn").addEventListener("click", async () => {
+// Start and Join close while a request runs, and stay closed once it has put
+// this tab in a room: a second click used to open a second room.
+let busy = false;
+const oneAtATime = (enter) => async () => {
+  if (busy) return;
+  busy = true;
+  const open = ["createBtn", "joinBtn"].map($).filter((b) => !b.disabled);
+  for (const b of open) b.disabled = true;
+  if (await enter().catch((e) => err(e.message))) return;
+  busy = false;
+  for (const b of open) b.disabled = false;
+};
+
+$("createBtn").addEventListener("click", oneAtATime(async () => {
   const name = $("nameInput").value.trim();
   if (!name) return err("give yourself a name first");
   await chrome.storage.local.set({ name });
@@ -54,13 +67,15 @@ $("createBtn").addEventListener("click", async () => {
       $("err").classList.add("said");
       await new Promise((r) => setTimeout(r, 1100));
     } else {
-      return showLink(`${RELAY}/r/${res.code}`);
+      showLink(`${RELAY}/r/${res.code}`);
+      return true;
     }
   }
   window.close();
-});
+  return true;
+}));
 
-$("joinBtn").addEventListener("click", async () => {
+$("joinBtn").addEventListener("click", oneAtATime(async () => {
   const raw = $("codeInput").value.trim();
   const link = raw.match(/^(https?:\/\/[^/]+)\/r\/([A-Za-z0-9]{5})/);
   const server = link ? link[1] : RELAY;
@@ -73,7 +88,8 @@ $("joinBtn").addEventListener("click", async () => {
   const res = await sw({ type: "join", tabId, server, name, code, avatar: myFace });
   if (!res || res.error) return err((res && res.error) || "could not join");
   window.close();
-});
+  return true;
+}));
 
 // pasting a code/link then hitting Enter should join, same as clicking Join —
 // there's no <form> here (Enter does nothing by default on a bare input)

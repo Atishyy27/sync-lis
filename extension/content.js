@@ -520,6 +520,7 @@
 
   // report what this tab is playing so everyone else follows
   function reportContent() {
+    if (!state) return;   // not in a room (yet): nobody to tell
     const key = adapter.key();
     if (!key || key === reportedKey || !port) return;
     // Deliberately NOT skipped during an ad. Which video this is, is perfectly
@@ -705,6 +706,7 @@
         state = null;
         content = null;
         room = null;
+        reportedKey = null;   // the next room has not heard what is on here
         adapter.setRate(1);
         if (ui) {
           ui.unmount();

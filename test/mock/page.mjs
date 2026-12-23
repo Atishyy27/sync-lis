@@ -21,6 +21,7 @@ class El {
     this.text = "";
     this.html = "";
     this.standIns = new Map();
+    this.on = {};
   }
   get textContent() { return this.text + this.children.map((c) => c.textContent).join(""); }
   set textContent(v) { this.children = []; this.text = String(v); }
@@ -64,16 +65,20 @@ class El {
   }
   querySelectorAll() { return []; }
   setAttribute() {}
-  addEventListener() {}
+  addEventListener(type, f) { (this.on[type] ||= []).push(f); }
+  click() { if (!this.disabled) for (const f of this.on.click || []) f({ preventDefault() {} }); }
   focus() {}
+  select() {}
 }
 
 // Loads the agent into a page and attaches it. `deliver` is the service worker
-// posting a message to it, `find` looks an element up by id anywhere.
-export function runAgent({ href = "https://example.com/watch" } = {}) {
+// posting a message to it, `find` looks an element up by id anywhere, `tick`
+// runs the page's 2 s loop once. `media` is what querySelectorAll finds there.
+export function runAgent({ href = "https://example.com/watch", media = [] } = {}) {
   const url = new URL(href);
   const html = new El("html");
   const sent = [];
+  const loops = [];
   const port = {
     onMessage: { addListener(f) { port.deliver = f; } },
     onDisconnect: { addListener() {} },
@@ -84,10 +89,10 @@ export function runAgent({ href = "https://example.com/watch" } = {}) {
     document: {
       title: "", hidden: false, activeElement: null, documentElement: html,
       createElement: (tag) => new El(tag),
-      querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
+      querySelector: () => null, querySelectorAll: () => media, addEventListener() {},
     },
     chrome: { runtime: { connect: () => port, onMessage: { addListener() {} } } },
-    setTimeout: () => 0, setInterval: () => 0, clearTimeout() {}, clearInterval() {},
+    setTimeout: () => 0, setInterval: (f, ms) => { loops.push({ f, ms }); return 0; }, clearTimeout() {}, clearInterval() {},
     addEventListener() {}, requestAnimationFrame() {},
     URL, URLSearchParams, console,
   };
@@ -99,7 +104,42 @@ export function runAgent({ href = "https://example.com/watch" } = {}) {
   return {
     sent,
     deliver: (m) => port.deliver(m),
+    tick: () => { for (const l of loops) if (l.ms === 2000) l.f(); },
     find: (id) => html.all().find((e) => e.id === id) || null,
     findClass: (c) => html.all().find((e) => e.classList.contains(c)) || null,
   };
 }
+
+// An <audio> element that is playing, for the pages above.
+export const audio = () => ({
+  tagName: "AUDIO", src: "https://example.com/a.mp3", currentSrc: "", duration: 200, currentTime: 5,
+  paused: false, readyState: 4, playbackRate: 1, volume: 1,
+  addEventListener() {}, removeEventListener() {}, pause() { this.paused = true; }, async play() { this.paused = false; },
+});
+
+// Runs the real extension/popup.js. `reply` answers its messages to the service
+// worker, `asked` lists them. Resolves once the popup has finished opening.
+export async function runPopup({ url = "https://www.youtube.com/watch?v=abc", reply, clipboard = true } = {}) {
+  const els = new Map();
+  const asked = [], closed = [];
+  const get = (id) => { if (!els.has(id)) els.set(id, Object.assign(new El("div"), { id, disabled: false, value: "" })); return els.get(id); };
+  const sandbox = {
+    document: { getElementById: get, createElement: (tag) => new El(tag), querySelectorAll: () => [] },
+    navigator: { clipboard: { writeText: async () => { if (!clipboard) throw new Error("blocked"); } } },
+    chrome: {
+      runtime: { sendMessage: async (m) => { asked.push(m); return m.type === "status" ? null : reply(m); } },
+      tabs: { query: async () => [{ id: 1, url }] },
+      storage: { local: { get: async (d) => ({ ...d, name: "host" }), set: async () => {} } },
+    },
+    setTimeout: (f) => setTimeout(f, 1),
+    close: () => { closed.push(true); },
+    console,
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.join(EXT, "popup.js"), "utf8"), sandbox, { filename: "popup.js" });
+  await settle();
+  return { asked, closed, get };
+}
+
+export const settle = () => new Promise((r) => setTimeout(r, 20));
