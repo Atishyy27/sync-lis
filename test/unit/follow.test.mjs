@@ -93,3 +93,33 @@ test("a pasted link that the site redirects is opened once, not over and over", 
   await w.roomIs(short);
   assert.deepEqual(w.sentTo(), [short.url]);
 });
+
+test("putting something new on is not undone by a state the relay sent before it heard", async (t) => {
+  const w = await inRoom(t, NETFLIX.url);
+  w.agent.handle({ type: "content", ...NETFLIX, time: 0 });
+  assert.ok(await waitFor(() => w.s.content?.key === NETFLIX.key), "the room is on the film");
+  w.tab.url = SONG.url;                                     // they open a song instead
+  w.agent.handle({ type: "content", ...SONG, time: 0 });
+  await w.roomIs(NETFLIX);                                  // sent before that arrived
+  assert.deepEqual(w.sentTo(), [], "the tab is not thrown back to the film");
+  assert.ok(await waitFor(() => w.s.content?.key === SONG.key), "and the room follows to the song");
+});
+
+test("once the relay has heard, someone else's change is followed at once", async (t) => {
+  const w = await inRoom(t, SONG.url);
+  w.agent.handle({ type: "content", ...SONG, time: 0 });
+  assert.ok(await waitFor(() => w.s.content?.key === SONG.key), "heard");
+  await w.roomIs(NETFLIX);
+  assert.deepEqual(w.sentTo(), [NETFLIX.url]);
+});
+
+test("if the relay never takes it, the tab goes back to the room after three seconds", async (t) => {
+  const w = await inRoom(t, SONG.url);
+  w.s.ws.send = () => {};                                   // lost on the way
+  w.agent.handle({ type: "content", ...SONG, time: 0 });
+  await w.roomIs(NETFLIX);
+  assert.deepEqual(w.sentTo(), []);
+  w.sw.advance(3100);
+  await w.roomIs(NETFLIX);
+  assert.deepEqual(w.sentTo(), [NETFLIX.url]);
+});

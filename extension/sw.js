@@ -176,6 +176,12 @@ async function injectAgent(tabId) {
 // would leave nobody able to log in.
 const NAV_RETRY_MS = 5000;
 
+// When someone here puts something new on, states the relay sent before it heard
+// are still on their way, and following one would throw the tab back to the old
+// video. So the tab holds its claim until the relay repeats it, or for this
+// long if the relay never does.
+const CLAIM_MS = 3000;
+
 const sameUrl = (a, b) => {
   try {
     const x = new URL(a), y = new URL(b);
@@ -191,6 +197,8 @@ async function followContent(tabId, s) {
   // already watching it. A pasted link has no key until a player names it, and
   // a tab with nothing on has none either: two blanks are not a match.
   if (c.key && c.key === s.agentKey) return;
+  const claimed = () => s.claim && Date.now() - s.claim.at < CLAIM_MS;
+  if (claimed()) return;
   // Rejoining a room you never really left should not reload your tab. The
   // agent has not reported yet at this point, so the URL is what we have.
   let tab = null;
@@ -198,7 +206,7 @@ async function followContent(tabId, s) {
     tab = await chrome.tabs.get(tabId);
     if (tab.url && sameUrl(tab.url, c.url)) return;
   } catch {}
-  if (s.content !== c) return;       // newer news came meanwhile and is on it
+  if (s.content !== c || claimed()) return;   // newer news came meanwhile
   if (s.nav) {
     if (Date.now() - s.nav.at < NAV_RETRY_MS) return;
     if (tab && tab.url !== s.nav.from) return;
@@ -269,7 +277,7 @@ function newSession(tabId, server, name) {
   return {
     code: null, server, name, ws: { readyState: 3, close() {} },   // no socket yet
     state: null, content: null, offset: 0, members: [],
-    ports: portsOf(tabId), agentKey: null, nav: null, retries: 0, beat: null,
+    ports: portsOf(tabId), agentKey: null, nav: null, claim: null, retries: 0, beat: null,
   };
 }
 
@@ -375,6 +383,7 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
         }
         s.state = msg.state;
         s.content = msg.content;
+        if (s.claim && s.content && s.content.key === s.claim.key) s.claim = null;   // heard: from here on the room leads
         s.offset = msg.now - Date.now();
         s.members = msg.members;
         s.hostId = msg.hostId;
@@ -622,6 +631,7 @@ chrome.runtime.onConnect.addListener((port) => {
     } else if (m.type === "mute") {
       toVoice({ type: "mute", muted: m.muted });
     } else if (m.type === "content") {
+      if (!s.content || s.content.key !== m.key) s.claim = { key: m.key, at: Date.now() };
       // tell the room what we're on (server ignores it if unchanged)
       s.ws.send(JSON.stringify({
         type: "syncContent", key: m.key, url: m.url, title: m.title, kind: m.kind, time: m.time,
