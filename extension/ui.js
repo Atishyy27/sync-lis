@@ -269,6 +269,11 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
   const STINGS = [["drumroll", "drum roll"], ["airhorn", "airhorn"], ["rimshot", "ba dum tss"], ["sad", "sad trombone"]];
   const QUICK = ["😂", "❤️", "🔥", "😭", "💀", "👀", "🎉", "🫠"];
 
+  // Who this person is, under the same names the popup uses, so what is typed in
+  // either place is there for the next room. `askedName`: the name box has been
+  // put in front of them once and they answered or closed it.
+  const keep = (what) => { try { chrome.storage.local.set(what).catch(() => {}); } catch {} };
+
   const ui = {
     root: null, sh: null, wrap: null,
     endedRoot: null,
@@ -280,6 +285,10 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
     myFace: "",
     expanded: false,
     drawerKind: null,
+    saved: null,        // { name, avatar, askedName } once storage has answered
+    asking: false,      // the sheet is open because we opened it
+    nameTouched: false, // something typed in the name box and not saved yet
+    introducedAs: null, // the member id we last checked against `saved`
 
     mount(handlers) {
       Object.assign(this.handlers, handlers || {});
@@ -317,6 +326,7 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
       }
 
       document.documentElement.appendChild(this.root);
+      this.loadSaved();
 
       window.addEventListener("message", () => {}); // reserved
       chrome.runtime.onMessage.addListener((msg) => {
@@ -618,8 +628,8 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
           </div>
         </div>
       `;
-      this.sheet.querySelector("#slSheetClose").onclick = () => this.sheet.classList.remove("show");
-      this.sheet.addEventListener("click", (e) => { if (e.target === this.sheet) this.sheet.classList.remove("show"); });
+      this.sheet.querySelector("#slSheetClose").onclick = () => this.closeSheet();
+      this.sheet.addEventListener("click", (e) => { if (e.target === this.sheet) this.closeSheet(); });
       this.sheet.querySelector("#slCopy").onclick = () => {
         const btn = this.sheet.querySelector("#slCopy");
         // feedback lives on the button itself, not in the thread — copying a
@@ -631,10 +641,14 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
           setTimeout(() => { btn.textContent = was; btn.classList.remove("copied"); }, 1400);
         });
       };
-      this.sheet.querySelector("#slSaveMe").onclick = () => {
-        const name = this.sheet.querySelector("#slMeName").value.trim();
-        this.handlers.onIdentity && this.handlers.onIdentity(name, this.myFace);
-      };
+      const nameBox = this.sheet.querySelector("#slMeName");
+      const save = () => { this.saveMe(); this.closeSheet(); };
+      this.nameTouched = false;
+      this.asking = false;
+      this.introducedAs = null;
+      nameBox.oninput = () => { this.nameTouched = true; };
+      nameBox.onkeydown = (e) => { if (e.key === "Enter" && !e.isComposing) save(); };
+      this.sheet.querySelector("#slSaveMe").onclick = save;
       this.sheet.querySelector("#slLock").onclick = () => {
         const on = this.sheet.querySelector("#slLock").classList.toggle("on");
         this.handlers.onLock && this.handlers.onLock(on);
@@ -647,7 +661,7 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
         b.textContent = f;
         b.onclick = () => {
           this.myFace = f;
-          this.handlers.onIdentity && this.handlers.onIdentity(this.sheet.querySelector("#slMeName").value.trim(), f);
+          this.saveMe();
           this.paintFaces();
         };
         faces.appendChild(b);
@@ -663,6 +677,42 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
 
     openSheet() {
       this.sheet.classList.add("show");
+    },
+    closeSheet() {
+      this.sheet.classList.remove("show");
+      this.nameTouched = false;
+      if (!this.asking) return;
+      this.asking = false;
+      if (this.saved) this.saved.askedName = true;
+      keep({ askedName: true });
+    },
+
+    loadSaved() {
+      const none = { name: "", avatar: "", askedName: false };
+      try {
+        chrome.storage.local.get(none).then((v) => { this.saved = v; }, () => { this.saved = none; });
+      } catch { this.saved = none; }
+    },
+
+    // tell the room, and remember it for the next one
+    saveMe() {
+      const name = this.sheet.querySelector("#slMeName").value.trim();
+      this.handlers.onIdentity && this.handlers.onIdentity(name, this.myFace);
+      const mine = {};
+      if (name) mine.name = name;
+      if (this.myFace) mine.avatar = this.myFace;
+      this.saved = Object.assign({}, this.saved, mine);
+      keep(mine);
+    },
+
+    // A join by link carries no avatar, and a rejoin carries the name the first
+    // join had. Once per join, say who they told us they are.
+    introduce(me) {
+      if (this.introducedAs === me.id) return;
+      this.introducedAs = me.id;
+      const name = this.saved.name || me.name, avatar = this.saved.avatar || me.avatar || "";
+      if (name === me.name && avatar === (me.avatar || "")) return;
+      this.handlers.onIdentity && this.handlers.onIdentity(name, avatar);
     },
 
     // ---------- state rendering ----------
@@ -755,17 +805,24 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
       });
 
       const linkBox = this.sheet.querySelector("#slLink");
-      if (document.activeElement !== linkBox) linkBox.value = `${room.server || ""}/r/${room.code}`;
+      // the boxes live in our shadow root: from the document, whatever has the
+      // focus in here is only ever the panel's own host element
+      const focused = this.sh.activeElement;
+      if (focused !== linkBox) linkBox.value = `${room.server || ""}/r/${room.code}`;
       const nameBox = this.sheet.querySelector("#slMeName");
-      if (me && document.activeElement !== nameBox) nameBox.value = me.name || "";
-      // FEEDBACK-02 A1: everyone who joined from a link showed up as "friend". Once per
-      // room, open the sheet on the name box so they can say who they are.
-      if (me && me.name === "friend" && this.askedName !== room.code) {
-        this.askedName = room.code;
+      if (me && focused !== nameBox && !this.nameTouched) {
+        nameBox.value = me.name === "friend" ? "" : me.name || "";
+        nameBox.placeholder = "your name, so they know it's you";
+      }
+      if (me && this.saved) this.introduce(me);
+      // FEEDBACK-02 A1: everyone who joined from a link showed up as "friend". Open
+      // the sheet on the name box so they can say who they are, until they have
+      // answered or closed it once.
+      if (me && me.name === "friend" && this.saved && !this.saved.name && !this.saved.askedName && !this.asking) {
+        this.asking = true;
         this.setExpanded(true);
         this.openSheet();
         nameBox.value = "";
-        nameBox.placeholder = "your name, so they know it's you";
         nameBox.focus();
       }
       if (me && !this.myFace && me.avatar) { this.myFace = me.avatar; this.paintFaces(); }

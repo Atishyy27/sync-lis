@@ -1,0 +1,109 @@
+// A first session in real Chromium, in GitHub Actions only: what a host and a
+// friend go through on the page itself. Same mock relay and fixture as
+// e2e.mjs, which covers joining, drops and a room that ends.
+//
+// Each part has a tag and its own room, and a part that crashes does not stop
+// the next, so a run against older code shows which parts it fails.
+import { startMockRelay } from "../mock/relay-server.mjs";
+import { startFixture, launchExt, tabIdFor, createRoom, until, sleep } from "./lib.mjs";
+
+const results = [];
+const relay = await startMockRelay();
+const fixture = await startFixture();
+const A = await launchExt("host");
+const B = await launchExt("friend");
+const others = [];          // browsers a part starts for itself
+let parts = 0;
+
+async function part(tag, fn) {
+  const pages = [];
+  const check = (name, ok, extra = "") => {
+    results.push(`${ok ? "PASS" : "FAIL"}  [${tag}] ${name}${ok ? "" : `  <-- ${extra}`}`);
+    console.log(results.at(-1));
+    if (!ok) process.exitCode = 1;
+  };
+  const open = async (who, url) => {
+    const page = await who.ctx.newPage();
+    pages.push(page);
+    await page.goto(url);
+    return page;
+  };
+  parts++;
+  try { await fn({ check, open, track: `${fixture.origin}/page.html?part=${parts}` }); }
+  catch (e) { check("ran to the end", false, String(e).split("\n")[0]); }
+  for (const p of pages) await p.close().catch(() => {});
+  await until(() => relay.liveSockets() === 0, 8000);
+}
+
+const room = (code) => relay.relay.cache.get(code);
+const people = (code) => Object.values(room(code)?.membersMeta || {});
+const linkTo = (code) => `${relay.url}/r/${code}`;
+const landed = (page, url) => until(() => page.url().startsWith(url), 25000);
+
+// starts a room from a page that is already open
+async function startRoom(page) {
+  const tab = await tabIdFor(A.sw, page.url());
+  const made = await createRoom(A.sw, tab, relay.url, "host");
+  if (!made?.code) throw new Error(`no room: ${JSON.stringify(made)}`);
+  return made.code;
+}
+
+try {
+  await part("name", async ({ check, open, track }) => {
+    const code = await startRoom(await open(A, track));
+    const sheet = (page) => page.locator(".sheet.show");
+    const closed = (page) => until(async () => (await sheet(page).count()) === 0, 3000);
+
+    let page = await open(B, linkTo(code));
+    await landed(page, track);
+    await sheet(page).waitFor({ timeout: 20000 });
+    const box = page.locator("#slMeName");
+    await box.click();
+    await page.keyboard.type("Asha", { delay: 500 });   // slower than the panel repaints
+    check("a name typed slowly stays as typed", (await box.inputValue()) === "Asha", await box.inputValue());
+    const face = page.locator("#slFaces button").nth(1);
+    const picked = await face.textContent();
+    await face.click();
+    await sleep(1000);
+    check("and after picking a face", (await box.inputValue()) === "Asha", await box.inputValue());
+    await box.click();
+    await page.keyboard.press("Enter");
+    check("enter closes the sheet", await closed(page));
+    check("the room has the name", await until(() => people(code).some((m) => m.name === "Asha"), 4000), JSON.stringify(people(code)));
+
+    await page.reload();
+    await page.waitForSelector("#sync-lis-root", { state: "attached", timeout: 20000 });
+    await sleep(3000);
+    check("the next page does not ask again", (await sheet(page).count()) === 0);
+
+    await page.close();
+    await until(() => people(code).length === 1, 8000);
+    page = await open(B, linkTo(code));
+    check("the next join has the name and the face", await until(() => people(code).some((m) => m.name === "Asha" && m.avatar === picked), 25000), JSON.stringify(people(code)));
+
+    // someone who would rather not say
+    const C = await launchExt("quiet");
+    others.push(C);
+    const quiet = await open(C, linkTo(code));
+    await landed(quiet, track);
+    await sheet(quiet).waitFor({ timeout: 20000 });
+    await quiet.locator("#slSheetClose").click();
+    await quiet.reload();
+    await quiet.waitForSelector("#sync-lis-root", { state: "attached", timeout: 20000 });
+    await sleep(3000);
+    check("closing the sheet is an answer too", (await sheet(quiet).count()) === 0);
+    if (await sheet(quiet).count()) await quiet.locator("#slSheetClose").click();
+    if (await quiet.locator(".tab").isVisible()) await quiet.locator(".tab").click();
+    await quiet.locator("#slSettings").click();
+    await quiet.locator("#slMeName").fill("Ravi");
+    await quiet.locator("#slSaveMe").click();
+    check("save closes the sheet", await closed(quiet));
+    check("and the room has that name", await until(() => people(code).some((m) => m.name === "Ravi"), 4000), JSON.stringify(people(code)));
+  });
+} finally {
+  for (const b of [A, B, ...others]) await b.ctx.close().catch(() => {});
+  await relay.close();
+  await fixture.close();
+}
+console.log(`\n${results.filter((r) => r.startsWith("PASS")).length}/${results.length} checks passed`);
+process.exit(process.exitCode || 0);

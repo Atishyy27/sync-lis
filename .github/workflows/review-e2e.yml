@@ -40,6 +40,23 @@ jobs:
       - name: Browser end to end, this branch
         run: node test/ci/e2e.mjs
 
+      - name: A first session, this branch
+        if: always()
+        run: node test/ci/session.mjs
+
+      # Every tagged part must have at least one check that the code before these
+      # fixes (d90fae6) fails, or that part proves nothing.
+      - name: The same session on d90fae6 must fail in every part
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/session-before" shots
+          git archive d90fae6 extension | tar -x -C "$RUNNER_TEMP/session-before"
+          EXT_DIR="$RUNNER_TEMP/session-before/extension" node test/ci/session.mjs > shots/session-on-old-code.log 2>&1 || true
+          cat shots/session-on-old-code.log
+          for part in $(grep -oE 'part\("[a-z ]+"' test/ci/session.mjs | cut -d'"' -f2); do
+            grep -qF "FAIL  [$part]" shots/session-on-old-code.log || { echo "part $part passed on the old code"; exit 1; }
+          done
+
       # a669cdd is the last commit before the November fixes. Not origin/master:
       # that has them since 4dab777, so it is no longer the old code.
       - name: Copy the old extension and relay code (a669cdd) for the before side
