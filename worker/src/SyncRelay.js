@@ -136,12 +136,12 @@ function applyHolds(sr) {
 // Structured, queryable operational logging. JSON on one line so the
 // dashboard indexes the fields and they can be filtered on.
 //
-// Deliberately counts and room codes only: never a title, URL, display name,
-// or chat message. The privacy policy this ships under says nothing is
-// tracked outside an active room, and the Web Store disclosure says the same;
-// logging what people actually watch would make both untrue. Everything here
-// answers "is the relay healthy and is anyone using it", which needs no
-// personal data at all.
+// Counts only: never a room code (whoever has one can walk in), title, URL,
+// name, address or chat message. extension/PRIVACY.md lists what is logged, so a
+// new field here means a new line there. Everything here answers "is the relay
+// healthy and is anyone using it", which needs no personal data at all.
+// wrangler.jsonc turns off Cloudflare's own line per request, which would hold
+// the visitor's IP address and the room link.
 const STORE_URL = "https://chromewebstore.google.com/detail/hcpjipoofgpnenpfjddkkodbobehonlb";
 
 const ev = (evt, fields = {}) => {
@@ -155,8 +155,8 @@ export class SyncRelay extends DurableObject {
     this.graceTimers = new Map(); // code -> Timeout (arrival grace)
     this.coalesce = new Map();    // code -> Timeout (position-ping broadcast coalescing)
     // Addresses are only ever here, in memory: never stored, logged or sent on.
-    this.addresses = new WeakMap(); // ws -> address, until that connection closes
-    this.opened = new Map();        // address -> { since, rooms }
+    this.addresses = new WeakMap(); // ws -> address, until that connection is in a room
+    this.opened = new Map();        // address -> { since, rooms }, cleared by the alarm too
     // No setWebSocketAutoResponse here: the app-level {type:"ping",t} the
     // client sends is answered with a LIVE Date.now() for clock-offset
     // calculation (see webSocketMessage below) — auto-response only replies
@@ -180,14 +180,18 @@ export class SyncRelay extends DurableObject {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  forgetOldAddresses() {
+    const now = Date.now();
+    for (const [a, o] of this.opened) if (now - o.since >= ROOMS_WINDOW_MS) this.opened.delete(a);
+  }
+
   // Counts a new room against the address asking for it; false when it has had
   // its share. The count is lost when the relay sleeps, which needs ten quiet
   // seconds from everyone, so it slows abuse down and is not a hard wall.
   mayOpenRoom(ws) {
-    const now = Date.now();
-    for (const [a, o] of this.opened) if (now - o.since >= ROOMS_WINDOW_MS) this.opened.delete(a);
+    this.forgetOldAddresses();
     const address = this.addresses.get(ws) || "unknown";
-    const o = this.opened.get(address) || { since: now, rooms: 0 };
+    const o = this.opened.get(address) || { since: Date.now(), rooms: 0 };
     if (o.rooms >= MAX_ROOMS_PER_ADDRESS) return false;
     o.rooms++;
     this.opened.set(address, o);
@@ -280,7 +284,7 @@ ${sr
   <a class="cta" href="${STORE_URL}" target="_blank" rel="noopener">Add sync-lis to Chrome</a>
   <p><button class="join" type="button" onclick="location.reload()">Installed? Join now</button></p>
   ${ownLogin ? `<p class="fine">You need your own ${ownLogin} login; each of you plays it in your own browser.</p>` : ""}
-  <p class="fine">Watch YouTube or Netflix, or listen to Spotify, together. Only a shared clock goes between you, never your video, audio or screen.</p>
+  <p class="fine">Watch YouTube or Netflix, or listen to Spotify, together. The room shares what is on, the time in it and your chat, never your video or screen.</p>
 </div>
 <div id="have">
   <p>Joining you now. If nothing happens, open sync-lis and enter the code above.</p>
@@ -328,7 +332,7 @@ ${sr
     sr.countdownAt = null;
     sr.emptyAt = now;
     await this.saveRoom(sr);
-    ev("room_held", { code: sr.code });
+    ev("room_held");
     // one alarm serves every held room; only move it earlier, never later
     const due = now + EMPTY_ROOM_TTL_MS;
     const cur = await this.ctx.storage.getAlarm();
@@ -341,7 +345,7 @@ ${sr
     const left = Object.values(sr.membersMeta);
     // wasClean separates "closed the tab" from "the connection died", which is
     // the difference between normal churn and a bug worth chasing
-    ev("member_left", { code: sr.code, wsCode, clean, remaining: left.length });
+    ev("member_left", { wsCode, clean, remaining: left.length });
     if (!left.length) return this.holdEmptyRoom(sr);
     // host left: pass it on, and never leave the room stuck locked. If the host
     // reconnected before the old connection was given up, they are in here under
@@ -385,7 +389,8 @@ ${sr
   // rooms whose time is up, and re-arms. Without it a room could be kept forever.
   async alarm() {
     const now = Date.now();
-    let next = null;
+    this.forgetOldAddresses();
+    let next = this.opened.size ? now + ROOMS_WINDOW_MS : null;
     const rooms = await this.ctx.storage.list({ prefix: "room:" });
     for (const { code } of rooms.values()) {
       const sr = await this.getRoom(code);
@@ -393,7 +398,7 @@ ${sr
       if (!sr.emptyAt) await this.dropGhosts(sr);
       const due = (sr.emptyAt || now) + EMPTY_ROOM_TTL_MS;
       if (due <= now) {
-        ev("room_expired", { code });
+        ev("room_expired");
         await this.deleteRoom(code);
       } else if (next == null || due < next) {
         next = due;
@@ -575,7 +580,7 @@ ${sr
       } else {
         sr = await this.getRoom(String(msg.code || "").toUpperCase().trim());
         if (!sr) {
-          ev("join_missed", { code: String(msg.code || "").toUpperCase().trim().slice(0, 5) });
+          ev("join_missed");
           att.tries = (att.tries || 0) + 1;
           ws.serializeAttachment(att);
           if (att.tries < MAX_JOIN_TRIES) return refuse("No session with that code.");
@@ -609,8 +614,9 @@ ${sr
         content: sr.content, state: sr.state, meId: memberId,
         history: sr.history,
       }));
+      this.addresses.delete(ws);   // only a new room is counted against it
       ev(msg.type === "syncCreate" ? "room_created" : "room_joined", {
-        code: sr.code, members: Object.keys(sr.membersMeta).length,
+        members: Object.keys(sr.membersMeta).length,
       });
       sr.lastAction = { name: me.name, action: "joined", at: Date.now() };
       await this.said(sr, `${me.name} joined`);
