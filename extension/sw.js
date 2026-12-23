@@ -14,14 +14,61 @@ const sessions = new Map(); // tabId -> session
 // the room would show the same person twice.
 const joining = new Set();
 
+// ---------- surviving a stopped worker ----------
+//
+// `sessions` dies with this worker, and Chrome may stop or lose the worker at
+// any time. chrome.storage.session outlives it, so what a rejoin needs is kept
+// there, one key per tab so two tabs never overwrite each other's record. It is
+// in memory only: Chrome clears it when the browser restarts and when the
+// extension is reloaded or updated, so those still end the room.
+const SAVED = "room:";
+
+function remember(tabId, s) {
+  chrome.storage.session.set({
+    [SAVED + tabId]: { code: s.code, server: s.server, name: s.name, agentKey: s.agentKey },
+  }).catch(() => {});
+}
+
+// the only way a session ends for good: dropped here and in storage together,
+// or the next worker would bring back a room the person has left
+function forget(tabId) {
+  sessions.delete(tabId);
+  chrome.storage.session.remove(SAVED + tabId).catch(() => {});
+}
+
+// The event that wakes a worker is delivered before the saved rooms have been
+// read. Answering it then would tell a live panel its room is over, so whatever
+// touches `sessions` waits for this first. Once restored, it runs at once.
+let restored = false;
+const restoring = restoreSessions();
+const whenRestored = (fn) => (restored ? fn() : restoring.then(fn));
+
+async function restoreSessions() {
+  try {
+    const saved = await chrome.storage.session.get(null);
+    for (const [key, r] of Object.entries(saved)) {
+      if (!key.startsWith(SAVED)) continue;
+      const tabId = Number(key.slice(SAVED.length));
+      try { await chrome.tabs.get(tabId); } catch { forget(tabId); continue; }
+      const s = newSession(r.server, r.name);
+      s.code = r.code;
+      s.agentKey = r.agentKey;
+      sessions.set(tabId, s);
+      rejoinLater(tabId, s, r.server, r.name);
+    }
+  } catch {}
+  restored = true;
+}
+
 async function joinTabOnce(tabId, origin, code) {
+  if (!restored) await restoring;
   if (joining.has(tabId)) return;
   const open = sessions.get(tabId);
   if (open) {
     if (open.code === code) return;      // already here
     // opening a different room link moves you into that room, rather than
     // silently doing nothing until you remember to press Leave
-    sessions.delete(tabId);
+    forget(tabId);
     open.retries = 99;
     try { open.ws.close(); } catch {}
   }
@@ -131,8 +178,11 @@ async function followContent(tabId, s) {
 const REJOIN_WAITS_MS = [1500, 3000, 5000, 8000, 12000, 20000, 30000, 30000];
 const CONNECT_TIMEOUT_MS = 10000;
 
+const RECONNECTING = { type: "note", text: "Connection lost, reconnecting..." };
+
 function rejoinLater(tabId, s, server, name) {
-  relayToPorts(s, { type: "note", text: "Connection lost, reconnecting..." });
+  s.reconnecting = true;   // a panel that attaches from here on is told too
+  relayToPorts(s, RECONNECTING);
   let attempt = 0;
   const left = () => sessions.get(tabId) !== s || s.retries >= 99;
   // The 20 s ping is gone with the socket, and a pending timer does not count
@@ -146,8 +196,16 @@ function rejoinLater(tabId, s, server, name) {
     const s2 = sessions.get(tabId);
     if (!again.error && s2 && s2 !== s) {
       stop();
-      s2.ports = s.ports;   // the agent's port outlives the socket
-      s2.agentKey = s.agentKey;
+      // the agent's port outlives the socket; a page that loaded meanwhile has
+      // already attached a port of its own to the new session
+      for (const port of s.ports) s2.ports.add(port);
+      // The relay sees a new person who has not arrived on the content yet, and
+      // the agent only reports a change, so say it here or everyone keeps
+      // reading "waiting for you".
+      const c = s2.content;
+      if (c && c.key && c.key === s2.agentKey && s2.ws.readyState === 1) {
+        s2.ws.send(JSON.stringify({ type: "syncContent", key: c.key, url: c.url, title: c.title, kind: c.kind, time: 0 }));
+      }
       relayToPorts(s2, { type: "note", text: "Back in the room" });
       pushToPorts(s2);
       return;
@@ -158,7 +216,7 @@ function rejoinLater(tabId, s, server, name) {
     if (sessions.get(tabId) !== s) { stop(); endPorts(s); return; }
     if (again.gone || attempt >= REJOIN_WAITS_MS.length) {
       stop();
-      sessions.delete(tabId);
+      forget(tabId);
       endPorts(s);
       return;
     }
@@ -167,15 +225,19 @@ function rejoinLater(tabId, s, server, name) {
   setTimeout(tryOnce, REJOIN_WAITS_MS[attempt++]);
 }
 
+function newSession(server, name) {
+  return {
+    code: null, server, name, ws: { readyState: 3, close() {} },   // no socket yet
+    state: null, content: null, offset: 0, members: [],
+    ports: new Set(), agentKey: null, navigatingTo: null, retries: 0, beat: null,
+  };
+}
+
 // `stillWanted`, when given, is asked just before the session is registered: a
 // rejoin that finishes after the person left must not bring the room back.
 function startSession(tabId, server, name, joinMsg, stillWanted) {
   return new Promise((resolve) => {
-    const s = {
-      code: null, server, name, ws: null,
-      state: null, content: null, offset: 0, members: [],
-      ports: new Set(), agentKey: null, navigatingTo: null, retries: 0, beat: null,
-    };
+    const s = newSession(server, name);
     const ws = new WebSocket(server.replace(/^http/, "ws"));
     s.ws = ws;
     let settled = false;
@@ -211,10 +273,14 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
         // never let two sessions share a tab; the older one loses its socket
         const prev = sessions.get(tabId);
         if (prev && prev !== s) {
+          // same room again: the page still has on what it had on, so
+          // followContent must not reload it over a longer URL (&t=, &list=)
+          if (prev.code === s.code) s.agentKey = prev.agentKey;
           prev.retries = 99;
           try { prev.ws.close(); } catch {}
         }
         sessions.set(tabId, s);
+        remember(tabId, s);
         // An MV3 service worker is killed after 30s of inactivity, and killing
         // it takes this WebSocket -- and the whole session -- with it. Sending
         // over the socket resets that idle timer (Chrome 116+), so a quiet
@@ -231,7 +297,7 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
           await injectAgent(tabId);
         } catch {
           ws.close();
-          sessions.delete(tabId);
+          forget(tabId);
           return done({ error: "This tab can't play together. Open YouTube, Spotify or Netflix here first." });
         }
         if (s.content) followContent(tabId, s);
@@ -311,7 +377,7 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
       if (sessions.get(tabId) !== s) return;
       // a network blip is not the end of the session: keep trying to rejoin the same code
       if (s.code && s.retries < 99) { rejoinLater(tabId, s, server, name); return; }
-      sessions.delete(tabId);
+      forget(tabId);
       endPorts(s);
     };
     ws.onopen = () => ws.send(JSON.stringify(joinMsg));
@@ -395,23 +461,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "status") {
-    const s = sessions.get(msg.tabId);
-    sendResponse(s ? { code: s.code, members: s.members, server: s.server, content: s.content } : null);
-    return;
+    whenRestored(() => {
+      const s = sessions.get(msg.tabId);
+      sendResponse(s ? { code: s.code, members: s.members, server: s.server, content: s.content } : null);
+    });
+    return true;
   }
   if (msg.type === "create") {
-    startSession(msg.tabId, msg.server, msg.name, { type: "syncCreate", name: msg.name, avatar: msg.avatar }).then(sendResponse);
+    whenRestored(() => startSession(msg.tabId, msg.server, msg.name, { type: "syncCreate", name: msg.name, avatar: msg.avatar })).then(sendResponse);
     return true;
   }
   if (msg.type === "join") {
-    startSession(msg.tabId, msg.server, msg.name, { type: "syncJoin", code: msg.code, name: msg.name, avatar: msg.avatar }).then(sendResponse);
+    whenRestored(() => startSession(msg.tabId, msg.server, msg.name, { type: "syncJoin", code: msg.code, name: msg.name, avatar: msg.avatar })).then(sendResponse);
     return true;
   }
   if (msg.type === "leave") {
-    const s = sessions.get(msg.tabId);
-    sessions.delete(msg.tabId);
-    if (s) { s.retries = 99; s.ws.close(); endPorts(s); }
-    sendResponse(true);
+    whenRestored(() => {
+      const s = sessions.get(msg.tabId);
+      forget(msg.tabId);
+      if (s) { s.retries = 99; s.ws.close(); endPorts(s); }
+      sendResponse(true);
+    });
+    return true;
   }
 });
 
@@ -425,18 +496,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "sync-lis" || !port.sender.tab) return;
   const tabId = port.sender.tab.id;
-  const joined = sessions.get(tabId);
-  if (!joined) {
-    try { port.postMessage({ type: "ended" }); } catch {}
-    return;
-  }
-  joined.ports.add(port);
-  // A fresh connection — first join, or a reconnect after navigating between
-  // synced pages — gets the conversation replayed, not an empty box.
-  if (joined.history && joined.history.length) {
-    try { port.postMessage({ type: "history", items: joined.history }); } catch {}
-  }
-  if (joined.state) pushToPorts(joined);
+  let joined = null;
+  whenRestored(() => {
+    joined = sessions.get(tabId);
+    if (!joined) {
+      try { port.postMessage({ type: "ended" }); } catch {}
+      return;
+    }
+    joined.ports.add(port);
+    // A fresh connection — first join, or a reconnect after navigating between
+    // synced pages — gets the conversation replayed, not an empty box.
+    if (joined.history && joined.history.length) {
+      try { port.postMessage({ type: "history", items: joined.history }); } catch {}
+    }
+    if (joined.state) pushToPorts(joined);
+    if (joined.reconnecting) {
+      try { port.postMessage(RECONNECTING); } catch {}
+    }
+  });
 
   const RELAY = {
     hold: (m) => ({ type: "syncHold", holding: m.holding }),
@@ -457,7 +534,10 @@ chrome.runtime.onConnect.addListener((port) => {
     hostLock: (m) => ({ type: "syncHostLock", locked: m.locked }),
   };
 
-  port.onMessage.addListener((m) => {
+  // both listeners are added now, not after the restore: a port drops what
+  // arrives while nobody is listening, and a Leave must not get lost
+  port.onMessage.addListener((m) => whenRestored(() => {
+    if (!joined) return;
     // Resolve the CURRENT session every time. A reconnect swaps in a new
     // session object, and a handler closed over the old one would keep
     // checking a dead socket — the agent would still receive state while
@@ -467,11 +547,17 @@ chrome.runtime.onConnect.addListener((port) => {
     // leaving has to work while the socket is down, or a person who is
     // reconnecting could not get out of the room
     if (m.type === "leave") {
-      sessions.delete(tabId);
+      forget(tabId);
       s.retries = 99;
       try { s.ws.close(); } catch {}
       endPorts(s);
       return;
+    }
+    // what the page has on is worth knowing with the socket down too: the
+    // rejoin must not claim to be on something the tab has moved off
+    if (m.type === "content" && s.agentKey !== m.key) {
+      s.agentKey = m.key;
+      remember(tabId, s);
     }
     if (s.ws.readyState !== 1) return;
     if (RELAY[m.type]) {
@@ -484,19 +570,18 @@ chrome.runtime.onConnect.addListener((port) => {
     } else if (m.type === "mute") {
       toVoice({ type: "mute", muted: m.muted });
     } else if (m.type === "content") {
-      s.agentKey = m.key;
       if (s.navigatingTo === m.key) s.navigatingTo = null;
       // tell the room what we're on (server ignores it if unchanged)
       s.ws.send(JSON.stringify({
         type: "syncContent", key: m.key, url: m.url, title: m.title, kind: m.kind, time: m.time,
       }));
     }
-  });
-  port.onDisconnect.addListener(() => {
-    joined.ports.delete(port);
+  }));
+  port.onDisconnect.addListener(() => whenRestored(() => {
+    if (joined) joined.ports.delete(port);
     const cur = sessions.get(tabId);
     if (cur) cur.ports.delete(port);
-  });
+  }));
 });
 
 // ---------- navigation: re-inject, and auto-join room links ----------
@@ -512,6 +597,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   }
 
   // an existing session's tab navigated: the agent went with the old page
+  if (!restored) await restoring;
   const s = sessions.get(tabId);
   if (!s) return;
   try {
@@ -521,10 +607,10 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
+chrome.tabs.onRemoved.addListener((tabId) => whenRestored(() => {
   const s = sessions.get(tabId);
   if (!s) return;
-  sessions.delete(tabId);
+  forget(tabId);
   s.retries = 99;
   try { s.ws.close(); } catch {}
-});
+}));

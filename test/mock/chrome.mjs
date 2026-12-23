@@ -14,9 +14,15 @@ const listener = () => {
 
 export function makeChrome({ tabs = {}, name = "tester" } = {}) {
   const calls = { executeScript: [], tabsUpdate: [], created: [], platformInfo: 0 };
-  const flags = { failInject: false };
+  // sessionRead: a promise that holds back the answer to storage.session.get
+  // onInject: called when the agent is injected, to stand in for a fresh page
+  const flags = { failInject: false, sessionRead: null, onInject: null };
   const ev = { onMessage: listener(), onConnect: listener(), onUpdated: listener(), onRemoved: listener(), onInstalled: listener() };
   let queryResult = [];
+  // chrome.storage.session: like the real one it outlives the worker
+  const session = {};
+  const copy = (v) => JSON.parse(JSON.stringify(v));
+  const closed = new Set();   // tab ids that no longer exist
   const chrome = {
     runtime: {
       setUninstallURL() {},
@@ -27,13 +33,30 @@ export function makeChrome({ tabs = {}, name = "tester" } = {}) {
     },
     tabs: {
       onUpdated: ev.onUpdated, onRemoved: ev.onRemoved,
-      get: async (id) => tabs[id] || { id, url: "https://www.youtube.com/watch?v=abc" },
+      get: async (id) => {
+        if (closed.has(id)) throw new Error(`No tab with id: ${id}.`);
+        return tabs[id] || { id, url: "https://www.youtube.com/watch?v=abc" };
+      },
       update: async (id, props) => { calls.tabsUpdate.push({ id, ...props }); },
       create: async (p) => { calls.created.push(p); },
       query: async () => queryResult,
     },
-    scripting: { executeScript: async (a) => { if (flags.failInject) throw new Error("cannot script this tab"); calls.executeScript.push(a); } },
-    storage: { local: { get: async (d) => ({ ...d, name }), set: async () => {} } },
+    scripting: {
+      executeScript: async (a) => {
+        if (flags.failInject) throw new Error("cannot script this tab");
+        calls.executeScript.push(a);
+        if (flags.onInject) flags.onInject(a);
+      },
+    },
+    storage: {
+      local: { get: async (d) => ({ ...d, name }), set: async () => {} },
+      session: {
+        // the snapshot is taken when asked and handed over late, the worst case
+        get: async () => { const snap = copy(session); if (flags.sessionRead) await flags.sessionRead; return snap; },
+        set: async (items) => { Object.assign(session, copy(items)); },
+        remove: async (key) => { delete session[key]; },
+      },
+    },
     offscreen: { hasDocument: async () => true, createDocument: async () => {} },
   };
 
@@ -57,7 +80,9 @@ export function makeChrome({ tabs = {}, name = "tester" } = {}) {
   };
 
   return {
-    chrome, calls, flags, send, connectAgent,
+    chrome, calls, flags, send, connectAgent, session,
+    dropListeners: () => { for (const e of Object.values(ev)) e.list.length = 0; },
+    closeTab: (tabId) => { closed.add(tabId); for (const l of ev.onRemoved.list) l(tabId); },
     setQuery: (r) => { queryResult = r; },
     fireUpdated: (tabId, url) => Promise.all(ev.onUpdated.list.map((l) => l(tabId, { status: "complete" }, { id: tabId, url }))),
     fireInstalled: (reason) => Promise.all(ev.onInstalled.list.map((l) => l({ reason }))),
@@ -67,16 +92,30 @@ export function makeChrome({ tabs = {}, name = "tester" } = {}) {
 // Run extension/sw.js in a context with this fake chrome. `scale` shrinks every
 // timer so a 30 s retry wait takes a fraction of a second. `WebSocketImpl`
 // defaults to Node's own WebSocket client, pointed at the mock relay.
+// `kill` is Chrome stopping the worker: timers, sockets and listeners go, none
+// of its code runs again, and only what is in chrome.storage is left. Call
+// loadSw again with the same fake for the worker that starts next.
 export function loadSw({ fake, WebSocketImpl = globalThis.WebSocket, scale = 1 } = {}) {
+  const timers = [], sockets = [];
+  const kept = (list, x) => { list.push(x); return x; };
   const sandbox = {
-    chrome: fake.chrome, WebSocket: WebSocketImpl, URL, console,
-    setTimeout: (fn, ms, ...a) => setTimeout(fn, Math.max(1, (ms || 0) / scale), ...a),
-    setInterval: (fn, ms, ...a) => setInterval(fn, Math.max(1, (ms || 0) / scale), ...a),
+    chrome: fake.chrome, URL, console,
+    WebSocket: function (url) { return kept(sockets, new WebSocketImpl(url)); },
+    setTimeout: (fn, ms, ...a) => kept(timers, setTimeout(fn, Math.max(1, (ms || 0) / scale), ...a)),
+    setInterval: (fn, ms, ...a) => kept(timers, setInterval(fn, Math.max(1, (ms || 0) / scale), ...a)),
     clearTimeout, clearInterval,
   };
   vm.createContext(sandbox);
   vm.runInContext(read("sw.js"), sandbox, { filename: "sw.js" });
-  return { ctx: sandbox, sessions: () => vm.runInContext("sessions", sandbox) };
+  const kill = () => {
+    for (const t of timers) clearTimeout(t);
+    for (const ws of sockets) {
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      try { ws.close(); } catch {}
+    }
+    fake.dropListeners();
+  };
+  return { ctx: sandbox, sessions: () => vm.runInContext("sessions", sandbox), kill };
 }
 
 // Run extension/joinlink.js as the content script on a page.
