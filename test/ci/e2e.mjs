@@ -106,6 +106,14 @@ try {
   check("the panel is replaced by the reason", await until(async () => /this room has ended/i.test(await reason() || ""), 15000), String(await reason()));
   await pageC.click("#slEndedClose", { timeout: 5000 }).catch((e) => console.log(String(e)));
   check("dismiss removes it", await pageC.evaluate(() => !document.getElementById("sync-lis-ended") && !document.getElementById("sync-lis-root")));
+
+  // ---- another room on the same page, which was never reloaded ----
+  const again = await createRoom(C.sw, await tabIdFor(C.sw, fixture.origin), relay.url, "late");
+  check("a new room starts on the same page", !!again && /^[A-Z0-9]{5}$/.test(again.code || ""), JSON.stringify(again));
+  check("and the panel comes back for it", await until(() => pageC.evaluate((c) =>
+    document.getElementById("sync-lis-root")?.shadowRoot.querySelector("#slPcode").textContent === c, again.code), 8000));
+  check("the new room hears what the page has on", await until(() => relay.ctl.received.filter((m) => m.type === "syncContent").at(-1)?.url === pageC.url()
+    && relay.relay.cache.get(again.code)?.content?.url === pageC.url(), 8000));
   await C.ctx.close();
 } catch (e) {
   console.log("run crashed:", e);
