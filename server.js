@@ -313,7 +313,7 @@ function serveRoomLink(req, res, code) {
 <h1>sync-lis</h1>
 <div class="code">${code}</div>
 ${room
-  ? `<p>Room is live${room.members.size ? ` Â· ${room.members.size} inside` : ""}.</p>
+  ? `<p>Room is ${room.members.size ? `live Â· ${room.members.size} inside` : "open, nobody inside right now"}.</p>
      ${room.content ? `<p class="now">Playing: ${escapeHtml(room.content.title || room.content.url)}</p>` : ""}
      <p>With sync-lis installed, this tab joins automatically and jumps to what's playing. Nothing happening? Open the extension and enter the code.</p>`
   : `<p>That room isn't live right now.</p>`}
@@ -601,6 +601,28 @@ function transportTime(sr) {
   return s.paused ? s.time : s.time + ((Date.now() - s.at) / 1000) * (s.rate || 1);
 }
 
+// How long a room nobody is in is kept, so a wifi blip or a friend still
+// installing does not find it gone. Same rules as the Cloudflare relay
+// (holdEmptyRoom in worker/src/SyncRelay.js): playback is frozen where it was,
+// and nobody is host until someone returns.
+const EMPTY_ROOM_TTL_MS = 10 * 60 * 1000;
+
+function holdEmptyRoom(sr) {
+  clearTimeout(sr.graceTimer);
+  clearTimeout(sr.coalesce);
+  sr.coalesce = null;
+  sr.state = { paused: true, time: transportTime(sr), at: Date.now(), rate: sr.state.rate || 1 };
+  sr.heldPlaying = false;
+  sr.hostId = null;
+  sr.locked = false;
+  sr.countdownAt = null;
+  clearTimeout(sr.emptyTimer);
+  sr.emptyTimer = setTimeout(() => {
+    if (sr.members.size === 0) syncRooms.delete(sr.code);
+  }, EMPTY_ROOM_TTL_MS);
+  sr.emptyTimer.unref(); // an empty room is no reason to keep the process alive
+}
+
 // ---------- websocket ----------
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 });
@@ -669,12 +691,14 @@ wss.on("connection", (ws) => {
           lastAction: null,
           countdownAt: null,
           coalesce: null,
+          emptyTimer: null,  // set while nobody is in the room
         };
         syncRooms.set(sr.code, sr);
       } else {
         sr = syncRooms.get(String(msg.code || "").toUpperCase().trim());
         if (!sr) return ws.send(JSON.stringify({ type: "syncError", text: "No session with that code." }));
       }
+      clearTimeout(sr.emptyTimer); // someone is back: the room is no longer on hold
       syncRoom = sr;
       syncMe = {
         id: nextId++,
@@ -1071,8 +1095,7 @@ wss.on("connection", (ws) => {
     if (syncMe && syncRoom) {
       syncRoom.members.delete(syncMe.id);
       if (syncRoom.members.size === 0) {
-        clearTimeout(syncRoom.coalesce);
-        syncRooms.delete(syncRoom.code);
+        holdEmptyRoom(syncRoom);
       } else {
         // host left: pass it on, and never leave the room stuck locked
         if (syncRoom.hostId === syncMe.id) {

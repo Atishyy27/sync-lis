@@ -65,13 +65,13 @@ function client(name) {
   await sleep(400);
   check("leave shrinks member list", a.members.length === 1);
 
-  // last member leaves -> session gone
+  // last member leaves -> session held, a late rejoin still gets in
   a.ws.close();
   await sleep(400);
   const c = await client("late");
   c.send({ type: "syncJoin", code, name: "late" });
   await sleep(300);
-  check("empty session is deleted (code dead)", c.got("syncError").length === 1);
+  check("empty session is held, the same code still joins", c.joined && c.joined.code === code);
 
   console.log(results.join("\n"));
   [x, c].forEach((cl) => cl.ws.close());
