@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # the "before" screenshots read master's files
+          fetch-depth: 0 # the "before" side reads files of an older commit
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -40,23 +40,25 @@ jobs:
       - name: Browser end to end, this branch
         run: node test/ci/e2e.mjs
 
-      - name: Copy master's extension and relay code for the before side
+      # a669cdd is the last commit before the November fixes. Not origin/master:
+      # that has them since 4dab777, so it is no longer the old code.
+      - name: Copy the old extension and relay code (a669cdd) for the before side
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/before" shots
-          git archive origin/master extension worker/src | tar -x -C "$RUNNER_TEMP/before"
+          git archive a669cdd extension worker/src | tar -x -C "$RUNNER_TEMP/before"
 
       # A browser test that passes on the old code checks nothing. This run
-      # points the same test at master and must fail.
-      - name: The same run on master must fail
+      # points the same test at the old code and must fail.
+      - name: The same run on the old code must fail
         if: always()
         run: |
-          if EXT_DIR="$RUNNER_TEMP/before/extension" SYNCLIS_WORKER_DIR="$RUNNER_TEMP/before/worker/src" node test/ci/e2e.mjs > shots/e2e-on-master.log 2>&1; then
-            echo "the browser run passed on master, so it proves nothing"; cat shots/e2e-on-master.log; exit 1
+          if EXT_DIR="$RUNNER_TEMP/before/extension" SYNCLIS_WORKER_DIR="$RUNNER_TEMP/before/worker/src" node test/ci/e2e.mjs > shots/e2e-on-old-code.log 2>&1; then
+            echo "the browser run passed on the old code, so it proves nothing"; cat shots/e2e-on-old-code.log; exit 1
           fi
-          grep -E "^(PASS|FAIL)|checks passed" shots/e2e-on-master.log
+          grep -E "^(PASS|FAIL)|checks passed" shots/e2e-on-old-code.log
 
-      - name: Screenshots, before (master) and after (this branch)
+      - name: Screenshots, before (a669cdd) and after (this branch)
         if: always()
         run: |
           export SHOTS_DIR="$GITHUB_WORKSPACE/shots"
