@@ -328,3 +328,14 @@ test("[spotify] a page that needs a click first says so, and then plays", async 
   assert.ok(p.bar.playing);
   assert.equal(asksForClick(p), false);
 });
+
+// ---------- our own corrections are not somebody's doing ----------
+
+test("[seek echo] following a jump in the room does not send one back", async () => {
+  const p = arrive({ paused: false, time: 300, members: [HOST, GUEST] });
+  await p.wait(6500);                     // the page looks at its player every 2 s
+  p.room.transport(false, 900);
+  await p.wait(6000);
+  assert.ok(apart(p) < 1);
+  assert.equal(said(p.cmds()), "");
+});

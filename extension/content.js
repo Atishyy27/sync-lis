@@ -411,6 +411,7 @@
 
   function beginReconcile() {
     reconciling = true;
+    lastObserved = null;   // where the player was before we moved it says nothing now
     clearTimeout(reconcileTimer);
     reconcileTimer = setTimeout(() => { reconciling = false; }, 1200);
   }
@@ -887,7 +888,8 @@
         const predicted = lastObserved + ((Date.now() - lastObservedAt) / 1000) * roomRate();
         if (Math.abs(now - predicted) > 2) sendCmd("seek");
       }
-      lastObserved = now;
+      // a player on its way to where we sent it is no place to measure from
+      lastObserved = reconciling ? null : now;
       lastObservedAt = Date.now();
     } else {
       lastObserved = null;
