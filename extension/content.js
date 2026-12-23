@@ -703,7 +703,10 @@
         content = null;
         room = null;
         adapter.setRate(1);
-        if (ui) ui.unmount();
+        if (ui) {
+          ui.unmount();
+          if (msg.text) ui.ended(msg.text);
+        }
       }
     });
     port.onDisconnect.addListener(() => {

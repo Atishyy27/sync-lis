@@ -101,6 +101,9 @@
 
 .pbody { flex: 1; overflow-y: auto; min-height: 60px; }
 
+/* the panel's last word: why the room ended */
+.endednote { padding: 12px 10px 14px; font-size: 13px; line-height: 1.45; color: #d9d2c4; }
+
 /* the race: everyone's playback position as runners on a shared track,
    which replaces the unlabelled hairline bar entirely */
 .race-wrap { padding: 10px 10px 8px; border-bottom: 1px solid #221e1a; }
@@ -268,6 +271,7 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
 
   const ui = {
     root: null, sh: null, wrap: null,
+    endedRoot: null,
     veil: null, holdcard: null,
     tab: null, panel: null, pbody: null,
     stream: null, typingEl: null, drawer: null,
@@ -280,6 +284,7 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
     mount(handlers) {
       Object.assign(this.handlers, handlers || {});
       if (this.root) return;
+      this.dismissEnded();
       this.root = document.createElement("div");
       this.root.id = "sync-lis-root";
       this.sh = this.root.attachShadow({ mode: "open" });
@@ -322,6 +327,38 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
     unmount() {
       if (this.root) this.root.remove();
       this.root = null;
+    },
+
+    // One sentence where the panel was, saying why it went. Its own root, so
+    // that joining another room mounts a panel as if this were not here.
+    ended(text) {
+      this.dismissEnded();
+      const make = (tag, className, ...kids) => {
+        const e = document.createElement(tag);
+        e.className = className;
+        e.append(...kids);
+        return e;
+      };
+      const mark = make("span", "pmark", "sync\u2011", make("b", "", "lis"));
+      const close = make("button", "iconbtn", "\u00d7");
+      close.id = "slEndedClose";
+      close.title = "dismiss";
+      close.onclick = () => this.dismissEnded();
+      const line = make("div", "endednote", text);
+      line.id = "slEndedText";
+      line.setAttribute("role", "status");
+      const style = document.createElement("style");
+      style.textContent = CSS;
+      const card = make("div", "panel", make("div", "phead", mark, make("span", "spacer"), close), line);
+
+      this.endedRoot = document.createElement("div");
+      this.endedRoot.id = "sync-lis-ended";
+      this.endedRoot.attachShadow({ mode: "open" }).append(style, make("div", "wrap", make("div", "dock", card)));
+      document.documentElement.appendChild(this.endedRoot);
+    },
+    dismissEnded() {
+      if (this.endedRoot) this.endedRoot.remove();
+      this.endedRoot = null;
     },
 
     // ---------- dock (collapsed tab / expanded panel) ----------

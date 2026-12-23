@@ -124,9 +124,17 @@ function relayToPorts(s, msg) {
   }
 }
 
-function endPorts(s) {
+// Why a room ended, when it was not the person's own doing. Leaving needs no
+// explanation, so it sends none and the panel just goes.
+const WHY = {
+  gone: "This room has ended: the server no longer has it open.",
+  lost: "You are out of the room: the connection was lost and did not come back.",
+  page: "You are out of the room: sync-lis cannot run on this page.",
+};
+
+function endPorts(s, why) {
   for (const port of s.ports) {
-    try { port.postMessage({ type: "ended" }); } catch {}
+    try { port.postMessage({ type: "ended", text: why || null }); } catch {}
   }
 }
 
@@ -213,11 +221,11 @@ function rejoinLater(tabId, s, server, name) {
     if (again.error === "left") return stop();
     // the join worked but the agent could not be injected: startSession dropped
     // the new session, so nothing else would tell the panel
-    if (sessions.get(tabId) !== s) { stop(); endPorts(s); return; }
+    if (sessions.get(tabId) !== s) { stop(); endPorts(s, again.noAgent && WHY.page); return; }
     if (again.gone || attempt >= REJOIN_WAITS_MS.length) {
       stop();
       forget(tabId);
-      endPorts(s);
+      endPorts(s, again.gone ? WHY.gone : WHY.lost);
       return;
     }
     setTimeout(tryOnce, REJOIN_WAITS_MS[attempt++]);
@@ -298,7 +306,7 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
         } catch {
           ws.close();
           forget(tabId);
-          return done({ error: "This tab can't play together. Open YouTube, Spotify or Netflix here first." });
+          return done({ error: "This tab can't play together. Open YouTube, Spotify or Netflix here first.", noAgent: true });
         }
         if (s.content) followContent(tabId, s);
         done({ code: s.code });
