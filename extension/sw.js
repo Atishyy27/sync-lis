@@ -571,7 +571,7 @@ chrome.runtime.onConnect.addListener((port) => {
     if (RELAY[m.type]) {
       s.ws.send(JSON.stringify(RELAY[m.type](m)));
     } else if (m.type === "cmd") {
-      s.ws.send(JSON.stringify({ type: "syncCmd", action: m.action, time: m.time, key: m.key }));
+      s.ws.send(JSON.stringify({ type: "syncCmd", action: m.action, time: m.time, key: m.key, rate: m.rate }));
     } else if (m.type === "voice") {
       (m.on ? startVoice(tabId) : Promise.resolve(stopVoice(tabId)))
         .then((r) => relayToPorts(s, { type: "voiceState", on: !!(r && r.ok), error: r && r.error }));

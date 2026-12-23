@@ -163,6 +163,27 @@ try {
     check("the friend is where the host is", gap < 2.5, `${gap.toFixed(1)} s apart`);
     check("and the host was not moved", cmds(clicked).length === 0 && (await timeOf(pageA)) > before, cmds(clicked).join(" "));
   });
+
+  await part("speed", async ({ check, open, track }) => {
+    const rateOf = (page) => page.evaluate(() => document.querySelector("audio").playbackRate);
+    const setRate = (page, r) => page.evaluate((x) => { document.querySelector("audio").playbackRate = x; }, r);
+    const pageA = await open(A, track);
+    await play(pageA, 3);
+    const code = await startRoom(pageA);
+    await until(() => !room(code).state.paused, 12000);
+
+    await setRate(pageA, 1.25);
+    await sleep(5000);
+    check("alone, the host keeps the speed they chose", (await rateOf(pageA)) === 1.25, String(await rateOf(pageA)));
+    check("and the room has it", room(code).state.rate === 1.25, JSON.stringify(room(code).state));
+
+    const pageB = await open(B, linkTo(code));
+    await landed(pageB, track);
+    await until(() => pageB.evaluate(() => !document.querySelector("audio").paused), 15000);
+    await setRate(pageA, 1.5);
+    // small drift is steered with up to 8 % on top of the room's speed
+    check("the friend's player follows a change of speed", await until(async () => Math.abs((await rateOf(pageB)) - 1.5) < 0.13, 8000), String(await rateOf(pageB)));
+  });
 } finally {
   for (const b of [A, B, ...others]) await b.ctx.close().catch(() => {});
   await relay.close();

@@ -509,7 +509,7 @@
       && Math.abs(adapter.getTime() - expectedTime()) <= adapter.tolerance;
     if (here && level) settledKey = content.key;
     if (soloRoom()) {
-      adapter.setRate(1);
+      adapter.setRate(roomRate());
       if (pushed && here && !blocked && !level && settledKey === content.key && onlyMe()) tellPosition(localPaused);
       return;
     }
@@ -569,7 +569,7 @@
 
   const counts = { play: 0, pause: 0, seeked: 0, sent: 0, dropped: 0, err: null };
 
-  function sendCmd(action) {
+  function sendCmd(action, rate) {
     // a player that is not allowed to run speaks for nobody
     if (blocked) { counts.dropped++; return; }
     // YouTube plays an ad inside the SAME <video> element as the real
@@ -597,7 +597,7 @@
     // level would leave its person without controls.
     if (content && content.key && settledKey !== content.key && Date.now() - contentSince < 10000) { counts.dropped++; return; }
     try {
-      port.postMessage({ type: "cmd", action, time: adapter.getTime(), key: content && content.key });
+      port.postMessage({ type: "cmd", action, time: adapter.getTime(), key: content && content.key, rate });
       counts.sent++;
       return true;
     } catch (e) {
@@ -659,12 +659,14 @@
   // Someone changing the speed changes it for the room. Our own drift nudges
   // are always a multiple of the room's speed, so they are ignored here.
   const onRateChange = () => {
-    if (reconciling || !watched || !state) return;
+    if (!watched || !state) return;
+    // An ad, and a video that is only just loading, set a speed of their own.
+    if (adapter.isAd() || watched.readyState < 1) return;
     const r = watched.playbackRate;
     const base = roomRate();
     if (Math.abs(r - base * 0.92) < 0.01 || Math.abs(r - base * 1.08) < 0.01) return;
     if (Math.abs(r - base) < 0.01) return;
-    tell({ type: "cmd", action: "rate", rate: r, time: adapter.getTime(), key: content && content.key });
+    sendCmd("rate", r);
   };
 
   // <video>-based sites report transport via events; Spotify is polled instead

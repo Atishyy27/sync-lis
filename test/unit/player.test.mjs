@@ -208,3 +208,35 @@ test("[blocked] a site whose play button cannot say it was refused, as on Netfli
   assert.equal(said(p.cmds()), "");
   assert.ok(asksForClick(p));
 });
+
+// ---------- speed ----------
+
+const near = (a, b) => Math.abs(a - b) < 0.13;   // drift is steered with up to 8 %
+
+test("[speed] alone, the speed a person picks stays, and the room has it", async () => {
+  const p = await hostAlone({ time: 300, playing: true });
+  p.media.playbackRate = 1.5;
+  await p.wait(12000);
+  assert.equal(p.media.playbackRate, 1.5);
+  assert.equal(p.room.state.rate, 1.5);
+  assert.ok(apart(p) < 1, `room at ${p.room.time()}, player at ${p.media.currentTime}`);
+});
+
+test("[speed] a video that loads, or an ad, does not set the room's speed", async () => {
+  const p = await hostAlone({ time: 300, playing: true }, "https://www.youtube.com/watch?v=one");
+  p.media.playbackRate = 1.5;
+  await p.wait(3000);
+  p.media.readyState = 0;
+  p.media.playbackRate = 1;
+  await p.wait(10);
+  p.media.readyState = 4;
+  await p.wait(4000);
+  assert.equal(p.room.state.rate, 1.5, "after a load");
+  p.ad = true;
+  p.media.playbackRate = 1;
+  await p.wait(3000);
+  p.ad = false;
+  await p.wait(6000);
+  assert.equal(p.room.state.rate, 1.5, "after an ad");
+  assert.ok(near(p.media.playbackRate, 1.5));
+});
