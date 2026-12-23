@@ -107,11 +107,14 @@ export function makeChrome({ tabs = {}, name = "tester" } = {}) {
 // defaults to Node's own WebSocket client, pointed at the mock relay.
 // `kill` is Chrome stopping the worker: timers, sockets and listeners go, none
 // of its code runs again, and only what is in chrome.storage is left. Call
-// loadSw again with the same fake for the worker that starts next.
+// loadSw again with the same fake for the worker that starts next. `advance`
+// moves the worker's Date.now on without waiting; timers do not notice.
 export function loadSw({ fake, WebSocketImpl = globalThis.WebSocket, scale = 1 } = {}) {
   const timers = [], sockets = [];
   const kept = (list, x) => { list.push(x); return x; };
+  let ahead = 0;
   const sandbox = {
+    Date: class extends Date { static now() { return Date.now() + ahead; } },
     chrome: fake.chrome, URL, console,
     WebSocket: function (url) { return kept(sockets, new WebSocketImpl(url)); },
     setTimeout: (fn, ms, ...a) => kept(timers, setTimeout(fn, Math.max(1, (ms || 0) / scale), ...a)),
@@ -128,7 +131,7 @@ export function loadSw({ fake, WebSocketImpl = globalThis.WebSocket, scale = 1 }
     }
     fake.dropListeners();
   };
-  return { ctx: sandbox, sessions: () => vm.runInContext("sessions", sandbox), kill };
+  return { ctx: sandbox, sessions: () => vm.runInContext("sessions", sandbox), kill, advance: (ms) => { ahead += ms; } };
 }
 
 // Run extension/joinlink.js as the content script on a page.

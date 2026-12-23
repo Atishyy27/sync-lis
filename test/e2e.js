@@ -131,7 +131,7 @@ const videoState = (page) => page.evaluate(() => {
       const s = [...sessions.values()][0];
       return s ? {
         code: s.code, paused: s.state && s.state.paused, t: s.state && +s.state.time.toFixed(2),
-        content: s.content && s.content.key, agentKey: s.agentKey, navTo: s.navigatingTo,
+        content: s.content && s.content.key, agentKey: s.agentKey, navTo: s.nav && s.nav.url,
         ports: s.ports.size, ws: s.ws.readyState,
         last: s.lastAction && `${s.lastAction.name} ${s.lastAction.action}`,
         members: (s.members || []).map((m) => `${m.name}${m.holding ? "(buffering)" : ""}`),

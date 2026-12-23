@@ -170,7 +170,10 @@ async function injectAgent(tabId) {
 // The room's content changed (or we just joined): put this tab on it.
 // A navigation can quietly fail to take — most often when it races the load of
 // the page the user just opened — so an in-flight attempt expires and is
-// retried rather than being trusted forever.
+// retried rather than being trusted forever. One that did take is not: a tab
+// that has moved off the page it was on but is not where the room is was sent
+// on by the site, to its login page say, and pulling it back every few seconds
+// would leave nobody able to log in.
 const NAV_RETRY_MS = 5000;
 
 const sameUrl = (a, b) => {
@@ -181,21 +184,29 @@ const sameUrl = (a, b) => {
 };
 
 async function followContent(tabId, s) {
-  if (!s.content || !s.content.url) return;
-  if (s.content.key === s.agentKey) return;  // already watching it
+  const c = s.content;
+  // s.nav is the last attempt, and says nothing about any other content
+  if (s.nav && (!c || s.nav.url !== c.url)) s.nav = null;
+  if (!c || !c.url) return;
+  if (c.key === s.agentKey) return;  // already watching it
   // Rejoining a room you never really left should not reload your tab. The
   // agent has not reported yet at this point, so the URL is what we have.
+  let tab = null;
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (tab && tab.url && sameUrl(tab.url, s.content.url)) return;
+    tab = await chrome.tabs.get(tabId);
+    if (tab.url && sameUrl(tab.url, c.url)) return;
   } catch {}
-  if (s.navigatingTo === s.content.key && Date.now() - (s.navAt || 0) < NAV_RETRY_MS) return;
-  s.navigatingTo = s.content.key;
-  s.navAt = Date.now();
+  if (s.content !== c) return;       // newer news came meanwhile and is on it
+  if (s.nav) {
+    if (Date.now() - s.nav.at < NAV_RETRY_MS) return;
+    if (tab && tab.url !== s.nav.from) return;
+  }
+  // a page still loading is the one a lost race would leave the tab on
+  s.nav = { url: c.url, from: tab && (tab.pendingUrl || tab.url), at: Date.now() };
   try {
-    await chrome.tabs.update(tabId, { url: s.content.url });
+    await chrome.tabs.update(tabId, { url: c.url });
   } catch {
-    s.navigatingTo = null;
+    s.nav = null;
   }
 }
 
@@ -256,7 +267,7 @@ function newSession(tabId, server, name) {
   return {
     code: null, server, name, ws: { readyState: 3, close() {} },   // no socket yet
     state: null, content: null, offset: 0, members: [],
-    ports: portsOf(tabId), agentKey: null, navigatingTo: null, retries: 0, beat: null,
+    ports: portsOf(tabId), agentKey: null, nav: null, retries: 0, beat: null,
   };
 }
 
@@ -302,7 +313,7 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
         if (prev && prev !== s) {
           // same room again: the page still has on what it had on, so
           // followContent must not reload it over a longer URL (&t=, &list=)
-          if (prev.code === s.code) s.agentKey = prev.agentKey;
+          if (prev.code === s.code) { s.agentKey = prev.agentKey; s.nav = prev.nav; }
           else if (voiceTabId === tabId) stopVoice(tabId);   // that was for the other room
           prev.retries = 99;
           try { prev.ws.close(); } catch {}
@@ -609,7 +620,6 @@ chrome.runtime.onConnect.addListener((port) => {
     } else if (m.type === "mute") {
       toVoice({ type: "mute", muted: m.muted });
     } else if (m.type === "content") {
-      if (s.navigatingTo === m.key) s.navigatingTo = null;
       // tell the room what we're on (server ignores it if unchanged)
       s.ws.send(JSON.stringify({
         type: "syncContent", key: m.key, url: m.url, title: m.title, kind: m.kind, time: m.time,
