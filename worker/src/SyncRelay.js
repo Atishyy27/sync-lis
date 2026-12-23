@@ -25,6 +25,9 @@ const ARRIVAL_GRACE_MS = 20000;
 // How long after one player reports the end of an item the others may still be
 // reporting that same end. They are in sync, so it is a second or two.
 const LATE_END_MS = 30000;
+// The extension sends a ping every 20 s from every tab that is in a room, so a
+// connection this quiet has missed two and is dead, whatever the network says.
+const STALE_MS = 50 * 1000;
 // How long a room nobody is in is kept before it is deleted. A host alone in a
 // room is the normal state while a friend installs the extension, and a wifi
 // blip empties the room for a moment: deleting it at once turned both into
@@ -128,13 +131,10 @@ export class SyncRelay extends DurableObject {
     // with a fixed, pre-registered string, so it can't serve a timestamp
     // computed at reply time and doesn't fit this message.
     //
-    // server.js also runs a separate, lower-level 30s ws.ping()/isAlive
-    // sweep to reap dead sockets — a workaround for plain Node `ws` behind a
-    // raw TCP connection, where a half-open socket can sit unnoticed.
-    // Deliberately not ported: Cloudflare's own edge already tears down
-    // genuinely dead connections and fires webSocketClose/webSocketError,
-    // so the same failure mode this sweep exists for is handled a layer
-    // lower here.
+    // Dead connections: Cloudflare reports a close it sees, but a laptop that
+    // went to sleep or changed wifi closes nothing, and its docs tell apps that
+    // show who is online to use heartbeats with a deadline. The heartbeat is
+    // the ping the extension already sends; dropGhosts() is the deadline.
   }
 
   async fetch(request) {
@@ -288,21 +288,66 @@ ${sr
     if (cur == null || cur > due) await this.ctx.storage.setAlarm(due);
   }
 
-  // Deletes held rooms whose time is up and re-arms for the next one.
+  // Someone is out of the room, whether they closed the tab or went silent.
+  async memberGone(sr, me, wsCode, clean) {
+    delete sr.membersMeta[me.id];
+    const left = Object.values(sr.membersMeta);
+    // wasClean separates "closed the tab" from "the connection died", which is
+    // the difference between normal churn and a bug worth chasing
+    ev("member_left", { code: sr.code, wsCode, clean, remaining: left.length });
+    if (!left.length) return this.holdEmptyRoom(sr);
+    // host left: pass it on, and never leave the room stuck locked. If the host
+    // reconnected before the old connection was given up, they are in here under
+    // the same name with a later id, and the role is still theirs.
+    if (sr.hostId === me.id) {
+      sr.hostId = (left.find((m) => m.name === me.name && m.id > me.id) || left[0]).id;
+      sr.locked = false;
+    }
+    sr.lastAction = { name: me.name, action: "left", at: Date.now() };
+    await this.said(sr, `${me.name} left`);
+    applyHolds(sr); // their hold leaves with them
+    await this.syncBroadcast(sr);
+  }
+
+  // Take out members whose connection is gone or has been silent too long. Runs
+  // when someone joins, when anyone in the room pings, and from the alarm.
+  // `joining` is a member being added right now, whose socket is not tagged yet.
+  async dropGhosts(sr, joining = null) {
+    const now = Date.now();
+    const live = new Set([joining]);
+    for (const ws of this.socketsInRoom(sr.code)) {
+      const att = ws.deserializeAttachment();
+      if (att.seen && now - att.seen > STALE_MS) {
+        // untag it first, so its close is not handled as a second departure. If
+        // someone is there after all, their extension sees the close and rejoins.
+        ws.serializeAttachment(null);
+        try { ws.close(4000, "no sign of life"); } catch {}
+        continue;
+      }
+      // tagged by a version of this relay that did not note the time
+      if (!att.seen) ws.serializeAttachment({ ...att, seen: now });
+      live.add(att.memberId);
+    }
+    for (const m of Object.values(sr.membersMeta)) {
+      if (!live.has(m.id)) await this.memberGone(sr, m, 0, false);
+    }
+  }
+
+  // Looks at every room at least once per EMPTY_ROOM_TTL_MS while there are any:
+  // puts a room whose last connection vanished silently on hold, deletes held
+  // rooms whose time is up, and re-arms. Without it a room could be kept forever.
   async alarm() {
     const now = Date.now();
     let next = null;
     const rooms = await this.ctx.storage.list({ prefix: "room:" });
-    for (const [, sr] of rooms) {
-      if (!sr.emptyAt) continue;
-      const due = sr.emptyAt + EMPTY_ROOM_TTL_MS;
+    for (const { code } of rooms.values()) {
+      const sr = await this.getRoom(code);
+      if (!sr) continue;
+      if (!sr.emptyAt) await this.dropGhosts(sr);
+      const due = (sr.emptyAt || now) + EMPTY_ROOM_TTL_MS;
       if (due <= now) {
-        // someone may have come back since the room was read
-        const cur = await this.getRoom(sr.code);
-        if (cur && cur.emptyAt && Object.keys(cur.membersMeta).length === 0) {
-          ev("room_expired", { code: sr.code });
-          await this.deleteRoom(sr.code);
-        }
+        ev("room_expired", { code });
+        await this.deleteRoom(code);
       } else if (next == null || due < next) {
         next = due;
       }
@@ -423,11 +468,16 @@ ${sr
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
 
-    if (msg.type === "ping") {
-      return ws.send(JSON.stringify({ type: "pong", t: msg.t, now: Date.now() }));
-    }
-
     let att = ws.deserializeAttachment();
+
+    if (msg.type === "ping") {
+      ws.send(JSON.stringify({ type: "pong", t: msg.t, now: Date.now() }));
+      if (!att) return;
+      ws.serializeAttachment({ ...att, seen: Date.now() });
+      const sr = await this.getRoom(att.roomCode);
+      if (sr) await this.dropGhosts(sr);
+      return;
+    }
 
     if (msg.type === "syncCreate" || msg.type === "syncJoin") {
       if (att) return; // this socket already joined a room
@@ -468,9 +518,12 @@ ${sr
       };
       sr.membersMeta[memberId] = me;
       if (!sr.hostId) sr.hostId = memberId;
-      att = { roomCode: sr.code, memberId };
+      // before this socket is tagged, so the first thing it hears is its welcome
+      await this.dropGhosts(sr, memberId);
+      att = { roomCode: sr.code, memberId, seen: Date.now() };
       ws.serializeAttachment(att);
       await this.saveRoom(sr);
+      if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now() + EMPTY_ROOM_TTL_MS);
       ws.send(JSON.stringify({
         type: "syncJoined", code: sr.code, now: Date.now(),
         content: sr.content, state: sr.state, meId: memberId,
@@ -496,10 +549,10 @@ ${sr
     let bucketAt = att.bucketAt ?? now;
     if (now - bucketAt >= 1000) { bucket = 25; bucketAt = now; }
     if (--bucket < 0) {
-      ws.serializeAttachment({ ...att, bucket, bucketAt });
+      ws.serializeAttachment({ ...att, bucket, bucketAt, seen: now });
       return;
     }
-    att = { ...att, bucket, bucketAt };
+    att = { ...att, bucket, bucketAt, seen: now };
     ws.serializeAttachment(att);
 
     const sr = await this.getRoom(att.roomCode);
@@ -755,26 +808,7 @@ ${sr
     const sr = await this.getRoom(att.roomCode);
     if (!sr) return;
     const me = sr.membersMeta[att.memberId];
-    if (!me) return;
-    delete sr.membersMeta[att.memberId];
-    // wasClean separates "closed the tab" from "the connection died", which is
-    // the difference between normal churn and a bug worth chasing
-    ev("member_left", {
-      code: sr.code, wsCode: code, clean: !!wasClean,
-      remaining: Object.keys(sr.membersMeta).length,
-    });
-    if (Object.keys(sr.membersMeta).length === 0) {
-      return this.holdEmptyRoom(sr);
-    }
-    // host left: pass it on, and never leave the room stuck locked
-    if (sr.hostId === att.memberId) {
-      sr.hostId = Number(Object.keys(sr.membersMeta)[0]);
-      sr.locked = false;
-    }
-    sr.lastAction = { name: me.name, action: "left", at: Date.now() };
-    await this.said(sr, `${me.name} left`);
-    applyHolds(sr); // their hold leaves with them
-    await this.syncBroadcast(sr);
+    if (me) await this.memberGone(sr, me, code, !!wasClean);
   }
 
   async webSocketError(ws) {

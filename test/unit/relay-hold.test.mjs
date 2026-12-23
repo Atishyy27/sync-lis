@@ -116,6 +116,7 @@ test("the alarm never deletes a room that has people in it", async (t) => {
   const b = await openRoom(env, "b");
   await a.host.drop();                       // room A empties, alarm armed
   t.mock.timers.tick(TTL + 1000);
+  await b.host.say({ type: "ping", t: 0 });  // B's tab is alive, so it pings
   await env.fireAlarmIfDue();
   assert.equal(await env.relay.getRoom(a.code), null);
   assert.ok(await env.relay.getRoom(b.code), "room B still has its host");
@@ -145,7 +146,7 @@ test("a room that still has someone in it is unchanged: host passes on", async (
   const b = env.client();
   await b.say({ type: "syncJoin", code, name: "b" });
   await host.drop();
-  assert.equal(env.state.storage.alarm, null, "no hold, nobody left the room empty");
+  assert.equal(env.state.storage.map.get(`room:${code}`).emptyAt, undefined, "no hold, nobody left the room empty");
   assert.equal(b.last("syncState").hostId, b.last("syncJoined").meId);
 });
 

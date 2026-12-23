@@ -1134,9 +1134,12 @@ wss.on("connection", (ws) => {
       if (syncRoom.members.size === 0) {
         holdEmptyRoom(syncRoom);
       } else {
-        // host left: pass it on, and never leave the room stuck locked
+        // host left: pass it on, and never leave the room stuck locked. If the
+        // host reconnected before this connection was given up, they are in here
+        // under the same name with a later id, and the role is still theirs.
         if (syncRoom.hostId === syncMe.id) {
-          syncRoom.hostId = syncRoom.members.keys().next().value;
+          const left = [...syncRoom.members.values()];
+          syncRoom.hostId = (left.find((m) => m.name === syncMe.name && m.id > syncMe.id) || left[0]).id;
           syncRoom.locked = false;
         }
         syncRoom.lastAction = { name: syncMe.name, action: "left", at: Date.now() };
