@@ -38,9 +38,11 @@ function remember(tabId, s) {
   }).catch(() => {});
 }
 
-// the only way a session ends for good: dropped here and in storage together,
-// or the next worker would bring back a room the person has left
+// The only way a session ends for good: dropped here and in storage together,
+// or the next worker would bring back a room the person has left. The mic
+// closes with it, so whatever ends a room has to come through here.
 function forget(tabId) {
+  if (voiceTabId === tabId) stopVoice(tabId);
   sessions.delete(tabId);
   chrome.storage.session.remove(SAVED + tabId).catch(() => {});
 }
@@ -55,6 +57,7 @@ const whenRestored = (fn) => (restored ? fn() : restoring.then(fn));
 async function restoreSessions() {
   try {
     const saved = await chrome.storage.session.get(null);
+    voiceTabId = saved.voice ?? null;
     for (const [key, r] of Object.entries(saved)) {
       if (!key.startsWith(SAVED)) continue;
       const tabId = Number(key.slice(SAVED.length));
@@ -65,6 +68,7 @@ async function restoreSessions() {
       sessions.set(tabId, s);
       rejoinLater(tabId, s, r.server, r.name);
     }
+    if (voiceTabId !== null && !sessions.has(voiceTabId)) stopVoice(voiceTabId);
   } catch {}
   restored = true;
 }
@@ -299,6 +303,7 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
           // same room again: the page still has on what it had on, so
           // followContent must not reload it over a longer URL (&t=, &list=)
           if (prev.code === s.code) s.agentKey = prev.agentKey;
+          else if (voiceTabId === tabId) stopVoice(tabId);   // that was for the other room
           prev.retries = 99;
           try { prev.ws.close(); } catch {}
         }
@@ -369,7 +374,9 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
         followContent(tabId, s);
         pushToPorts(s);
       } else if (msg.type === "syncSignal") {
-        toVoice({ type: "signal", from: msg.from, data: msg.data });
+        // an offer opens the mic to answer it, so with voice off here nobody
+        // else's call may get through
+        if (voiceTabId === tabId) toVoice({ type: "signal", from: msg.from, data: msg.data });
       } else if (msg.type === "syncNarrate") {
         s.history.push(msg);
         relayToPorts(s, { type: "narrate", text: msg.text });
@@ -417,7 +424,14 @@ function startSession(tabId, server, name, joinMsg, stillWanted) {
 // The offscreen document owns the microphone and the peer connections; this
 // worker only introduces people to each other and carries the handshake.
 
+// The tab that is talking. In storage as well: the offscreen document, with the
+// open mic in it, outlives this worker, and the next one has to know whose it is.
 let voiceTabId = null;
+function setVoiceTab(tabId) {
+  voiceTabId = tabId;
+  const saved = chrome.storage.session;
+  (tabId === null ? saved.remove("voice") : saved.set({ voice: tabId })).catch(() => {});
+}
 
 async function ensureVoiceDoc() {
   const has = await chrome.offscreen.hasDocument();
@@ -448,8 +462,15 @@ async function startVoice(tabId) {
     }
     return { error: res.error };
   }
-  voiceTabId = tabId;
-  if (s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "syncVoice", on: true }));
+  // They may have left, or gone to another room, while the mic was opening. It
+  // is open now, and nothing that ends a room will come by again to close it.
+  const now = sessions.get(tabId);
+  if (!now || now.code !== s.code) {
+    if (voiceTabId === null) toVoice({ type: "leave" });
+    return { error: "not in a room" };
+  }
+  setVoiceTab(tabId);
+  if (now.ws.readyState === 1) now.ws.send(JSON.stringify({ type: "syncVoice", on: true }));
   // voice takes two: say so rather than looking like it silently failed
   if (!peers.length) {
     relayToPorts(s, { type: "note", text: "Voice is on for you. You'll hear them once they turn theirs on too." });
@@ -460,7 +481,7 @@ async function startVoice(tabId) {
 function stopVoice(tabId) {
   const s = sessions.get(tabId);
   if (s && s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: "syncVoice", on: false }));
-  voiceTabId = null;
+  setVoiceTab(null);
   toVoice({ type: "leave" });
 }
 

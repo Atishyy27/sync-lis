@@ -16,19 +16,32 @@ export function makeChrome({ tabs = {}, name = "tester" } = {}) {
   const calls = { executeScript: [], tabsUpdate: [], created: [], platformInfo: 0 };
   // sessionRead: a promise that holds back the answer to storage.session.get
   // onInject: called when the agent is injected, to stand in for a fresh page
-  const flags = { failInject: false, sessionRead: null, onInject: null };
+  const flags = { failInject: false, sessionRead: null, onInject: null, voiceJoin: null };
   const ev = { onMessage: listener(), onConnect: listener(), onUpdated: listener(), onRemoved: listener(), onInstalled: listener() };
   let queryResult = [];
   // chrome.storage.session: like the real one it outlives the worker
   const session = {};
   const copy = (v) => JSON.parse(JSON.stringify(v));
   const closed = new Set();   // tab ids that no longer exist
+  // The offscreen document as the worker sees it: joining opens the mic, and so
+  // does answering an offer. voiceJoin: a promise that holds back the opening.
+  const voice = { open: false, sent: [] };
+  const toOffscreen = async (m) => {
+    if (m.target !== "voice") return null;
+    voice.sent.push(copy(m));
+    if (m.type === "leave") voice.open = false;
+    if (m.type === "signal" && m.data?.sdp?.type === "offer") voice.open = true;
+    if (m.type !== "join") return null;
+    if (flags.voiceJoin) await flags.voiceJoin;
+    voice.open = true;
+    return { ok: true };
+  };
   const chrome = {
     runtime: {
       setUninstallURL() {},
       getURL: (p) => `chrome-extension://test/${p}`,
       getPlatformInfo: () => { calls.platformInfo++; return Promise.resolve({}); },
-      sendMessage: () => Promise.resolve(null),
+      sendMessage: toOffscreen,
       onMessage: ev.onMessage, onConnect: ev.onConnect, onInstalled: ev.onInstalled,
     },
     tabs: {
@@ -80,7 +93,7 @@ export function makeChrome({ tabs = {}, name = "tester" } = {}) {
   };
 
   return {
-    chrome, calls, flags, send, connectAgent, session,
+    chrome, calls, flags, send, connectAgent, session, voice,
     dropListeners: () => { for (const e of Object.values(ev)) e.list.length = 0; },
     closeTab: (tabId) => { closed.add(tabId); for (const l of ev.onRemoved.list) l(tabId); },
     setQuery: (r) => { queryResult = r; },
