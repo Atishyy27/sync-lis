@@ -50,7 +50,7 @@ test("leave, then start again on the same page: the panel comes back for the new
 test("a page that attached while its tab was in no room is not forgotten", async (t) => {
   const w = await start(t);
   const agent = w.fake.connectAgent(TAB);
-  assert.equal(ended(agent), 1, "no room, so no panel");
+  assert.ok(await waitFor(() => ended(agent) === 1), "no room, so no panel");
   const code = await w.open();
   assert.ok(await waitFor(() => shows(agent, code)), "it hears of the room that starts later");
   agent.handle({ type: "chat", text: "hello" });
