@@ -22,6 +22,9 @@ import { DurableObject } from "cloudflare:workers";
 
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const ARRIVAL_GRACE_MS = 20000;
+// How long after one player reports the end of an item the others may still be
+// reporting that same end. They are in sync, so it is a second or two.
+const LATE_END_MS = 30000;
 // How long a room nobody is in is kept before it is deleted. A host alone in a
 // room is the normal state while a friend installs the extension, and a wifi
 // blip empties the room for a moment: deleting it at once turned both into
@@ -67,6 +70,16 @@ function isHolding(m, sr) {
 
 function holdingNames(sr) {
   return Object.values(sr.membersMeta).filter((m) => isHolding(m, sr)).map((m) => m.name);
+}
+
+// The same item played twice in a row: every player reports the end of the first
+// play, a moment apart, and the key cannot tell those reports from the end of
+// the second. So each player's first report soon after counts as the end that
+// was already dealt with; a second one from the same player is a new end.
+function lateEnding(sr, m) {
+  const e = sr.ended;
+  return !!e && !!sr.content && e.key === sr.content.key
+    && Date.now() - e.at < LATE_END_MS && !e.by.includes(m.id);
 }
 
 // "Wait for me": while anyone holds, the room pauses, and it resumes by
@@ -377,6 +390,7 @@ ${sr
 
   // Move the room onto the next thing in the running order.
   async playNext(sr, byName) {
+    const prev = sr.content;
     const next = sr.queue.shift();
     if (!next) {
       sr.content = null;
@@ -385,15 +399,20 @@ ${sr
       await this.said(sr, "that was the last one");
       return this.syncBroadcast(sr);
     }
-    sr.content = { key: next.key || null, url: next.url, title: next.title, kind: next.kind || "generic" };
+    // The same item again: the tabs are on that page already, so no player will
+    // report landing on it. Its name is known, and whoever had it on still has.
+    const again = !!prev && !!prev.key && (next.key ? next.key === prev.key : next.url === prev.url);
+    sr.content = again ? { ...prev, title: prev.title || next.title }
+      : { key: next.key || null, url: next.url, title: next.title, kind: next.kind || "generic" };
     sr.contentAt = Date.now();
     this.armArrivalGrace(sr);
-    for (const m of Object.values(sr.membersMeta)) m.arrivedKey = null;
+    if (!again) for (const m of Object.values(sr.membersMeta)) m.arrivedKey = null;
     sr.state = { paused: true, time: 0, at: Date.now(), rate: sr.state.rate || 1 };
     sr.heldPlaying = true;
+    if (again) applyHolds(sr);   // everyone may be there already, and then it starts now
     await this.syncSend(sr, {
       type: "syncNarrate",
-      text: `${next.title} — ${next.byName}'s pick${byName ? `, skipped by ${byName}` : ""}`,
+      text: `${sr.content.title} — ${next.byName}'s pick${byName ? `, skipped by ${byName}` : ""}`,
     });
     await this.syncBroadcast(sr);
   }
@@ -428,7 +447,7 @@ ${sr
           heldPlaying: false,
           lastAction: null,
           countdownAt: null,
-          endedKey: null,
+          ended: null,       // the last end acted on: { key, at, by: [member ids] }
           contentAt: null,
         };
       } else {
@@ -574,8 +593,8 @@ ${sr
         if (!sr.content || key !== sr.content.key) return;
         // no note: a player sends this by itself, nobody pressed anything
         if (lockedFor(sr, me)) return;
-        if (sr.endedKey === key) return;
-        sr.endedKey = key;
+        if (lateEnding(sr, me)) { sr.ended.by.push(me.id); return; }
+        sr.ended = { key, at: Date.now(), by: [me.id] };
         return this.playNext(sr);
       }
       case "syncAway": {
@@ -701,6 +720,9 @@ ${sr
         const wantKey = sr.content && sr.content.key;
         if (wantKey && msg.key && msg.key !== wantKey) return;
         if (lockedFor(sr, me)) return this.refuseLocked(ws, sr);
+        // a player pauses itself as it ends; if the item has started over since,
+        // that pause belongs to the play that is finished
+        if (msg.action === "pause" && lateEnding(sr, me) && t > transportTime(sr) + 5) return;
         if (msg.action === "pause") sr.heldPlaying = false;
         const rate = sr.state.rate || 1;
         if (msg.action === "play") sr.state = { paused: false, time: t, at: Date.now(), rate };

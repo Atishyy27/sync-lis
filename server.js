@@ -497,6 +497,7 @@ function labelFor(url) {
 
 // Move the room onto the next thing in the running order.
 function playNext(sr, byName) {
+  const prev = sr.content;
   const next = sr.queue.shift();
   if (!next) {
     // nothing left: stop, rather than leaving the finished track sitting there
@@ -507,15 +508,20 @@ function playNext(sr, byName) {
     return syncBroadcast(sr);
   }
   // key stays null until a player tells us what the page calls itself
-  sr.content = { key: next.key || null, url: next.url, title: next.title, kind: next.kind || "generic" };
+  // The same item again: the tabs are on that page already, so no player will
+  // report landing on it. Its name is known, and whoever had it on still has.
+  const again = !!prev && !!prev.key && (next.key ? next.key === prev.key : next.url === prev.url);
+  sr.content = again ? { ...prev, title: prev.title || next.title }
+    : { key: next.key || null, url: next.url, title: next.title, kind: next.kind || "generic" };
   sr.contentAt = Date.now();
   armArrivalGrace(sr);
-  for (const m of sr.members.values()) m.arrivedKey = null;
+  if (!again) for (const m of sr.members.values()) m.arrivedKey = null;
   sr.state = { paused: true, time: 0, at: Date.now(), rate: sr.state.rate || 1 };
   sr.heldPlaying = true; // start together once everyone has landed on it
+  if (again) applyHolds(sr); // everyone may be there already, and then it starts now
   syncSend(sr, {
     type: "syncNarrate",
-    text: `${next.title} — ${next.byName}'s pick${byName ? `, skipped by ${byName}` : ""}`,
+    text: `${sr.content.title} — ${next.byName}'s pick${byName ? `, skipped by ${byName}` : ""}`,
   });
   syncBroadcast(sr);
 }
@@ -556,6 +562,19 @@ function syncBroadcastSoon(sr) {
 // unbounded: a tab we are not allowed to script never reports arriving, and
 // one of those would freeze the room for everybody, forever.
 const ARRIVAL_GRACE_MS = 20000;
+// How long after one player reports the end of an item the others may still be
+// reporting that same end. They are in sync, so it is a second or two.
+const LATE_END_MS = 30000;
+
+// The same item played twice in a row: every player reports the end of the first
+// play, a moment apart, and the key cannot tell those reports from the end of
+// the second. So each player's first report soon after counts as the end that
+// was already dealt with; a second one from the same player is a new end.
+function lateEnding(sr, m) {
+  const e = sr.ended;
+  return !!e && !!sr.content && e.key === sr.content.key
+    && Date.now() - e.at < LATE_END_MS && !e.by.includes(m.id);
+}
 
 function isHolding(m, sr) {
   if (m.holding) return true;
@@ -824,10 +843,9 @@ wss.on("connection", (ws) => {
           if (!sr.content || key !== sr.content.key) return;
           // no note: a player sends this by itself, nobody pressed anything
           if (lockedFor(sr, me)) return;
-          // Everyone's player finishes, so ignore repeats of the SAME track.
-          // A time window would also swallow the next track's honest ending.
-          if (sr.endedKey === key) return;
-          sr.endedKey = key;
+          // Everyone's player finishes, so one end is acted on once.
+          if (lateEnding(sr, me)) { sr.ended.by.push(me.id); return; }
+          sr.ended = { key, at: Date.now(), by: [me.id] };
           return playNext(sr);
         }
         case "syncAway": {
@@ -963,6 +981,9 @@ wss.on("connection", (ws) => {
       const wantKey = syncRoom.content && syncRoom.content.key;
       if (wantKey && msg.key && msg.key !== wantKey) return;
       if (lockedFor(syncRoom, syncMe)) return refuseLocked(ws, syncRoom);
+      // a player pauses itself as it ends; if the item has started over since,
+      // that pause belongs to the play that is finished
+      if (msg.action === "pause" && lateEnding(syncRoom, syncMe) && t > transportTime(syncRoom) + 5) return;
       // someone deliberately pausing overrides an in-progress buffering hold
       if (msg.action === "pause") syncRoom.heldPlaying = false;
       const rate = syncRoom.state.rate || 1;
