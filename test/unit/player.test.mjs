@@ -4,7 +4,7 @@
 // [tag] must have a test that fails there.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { openPage, ME, THEM } from "../mock/player.mjs";
+import { openPage, openSpotify, ME, THEM } from "../mock/player.mjs";
 
 const said = (cmds) => cmds.map((m) => `${m.action}@${Math.round(m.time)}`).join(" ");
 const apart = (p) => Math.abs(p.media.currentTime - p.room.time());
@@ -272,4 +272,59 @@ test("[ads] an ad that fired no event does not leave its place in the room", asy
   p.media.currentTime = 0;           // the player on its way back to the video
   await p.wait(300);
   assert.equal(said(p.cmds(from)), "");
+});
+
+// ---------- spotify ----------
+
+const song = (id) => ({ key: `sp:track:${id}`, url: `https://open.spotify.com/track/${id}`, title: `song ${id}`, kind: "spotify" });
+
+// a friend's tab, just taken to the room's song
+function spotifyFriend(page) {
+  const p = openSpotify({ track: "ROOM", ...page });
+  p.room.content = song("ROOM");
+  p.room.meId = GUEST.id;
+  p.room.state = { paused: false, time: 60, at: p.clock.now, rate: 1 };
+  p.room.set({ members: [HOST, GUEST] });
+  return p;
+}
+const reported = (p) => p.sent.filter((m) => m.type === "content").map((m) => m.key).join(" ");
+const off = (p) => Math.abs(p.bar.time() - p.room.time());
+
+test("[spotify] a joining friend's own last song does not take over the room", async () => {
+  const p = spotifyFriend({ song: "OWN" });
+  await p.wait(12000);
+  assert.equal(reported(p), "sp:track:ROOM", "it says it is on the room's song");
+  assert.equal(p.room.content.key, "sp:track:ROOM");
+  assert.equal(p.bar.song, "ROOM", "and it put that on");
+  assert.ok(p.bar.playing);
+  assert.ok(off(p) < 3.5, `room at ${p.room.time()}, player at ${p.bar.time()}`);
+});
+
+test("[spotify] also when the player bar loads late", async () => {
+  const p = spotifyFriend({ song: null });
+  await p.wait(1500);
+  p.bar.put({ song: "OWN" }, 0);
+  await p.wait(10000);
+  assert.equal(p.room.content.key, "sp:track:ROOM");
+  assert.equal(p.bar.song, "ROOM");
+});
+
+test("[spotify] once on the room's song, picking another one does change the room", async () => {
+  const p = spotifyFriend({ song: "OWN" });
+  await p.wait(8000);
+  p.bar.put({ song: "NEXT" }, 0);
+  await p.wait(3000);
+  assert.equal(p.room.content.key, "sp:track:NEXT");
+});
+
+test("[spotify] a page that needs a click first says so, and then plays", async () => {
+  const p = spotifyFriend({ song: "OWN", touched: false });
+  await p.wait(10000);
+  assert.equal(p.room.content.key, "sp:track:ROOM");
+  assert.ok(asksForClick(p));
+  p.click();
+  await p.wait(5000);
+  assert.equal(p.bar.song, "ROOM");
+  assert.ok(p.bar.playing);
+  assert.equal(asksForClick(p), false);
 });

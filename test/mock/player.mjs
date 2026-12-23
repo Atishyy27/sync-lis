@@ -162,5 +162,38 @@ export function openPage({ href = "https://example.com/watch", player = {}, sele
   sandbox.window = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.join(EXT, "content.js"), "utf8"), sandbox, { filename: "content.js" });
+  page.adapter = sandbox.__syncLisAdapterProbe;
+  return page;
+}
+
+// Spotify's web player as the page shows it: no media element, a player bar
+// (`song`, null while it has not loaded) and the page's own play button, which
+// puts the page's track in the bar.
+export function openSpotify({ track, song, playing = false, touched = true }) {
+  const bar = { song, playing, base: 0, from: 0 };
+  let page = null;
+  const time = () => bar.base + (bar.playing ? (page.clock.now - bar.from) / 1000 : 0);
+  const put = (patch, at = time()) => { Object.assign(bar, { base: at, from: page.clock.now }, patch); };
+  const el = (textContent, attrs = {}, click) => ({ textContent, getAttribute: (a) => attrs[a] ?? null, click });
+  const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s) % 60).padStart(2, "0")}`;
+  bar.press = () => { if (bar.song && page.touched) put({ playing: !bar.playing }); };
+  bar.put = put;
+  bar.time = time;
+  page = openPage({
+    href: `https://open.spotify.com/track/${track}`, player: null, touched,
+    select(sel) {
+      if (sel.includes("action-bar-row")) return el("", {}, () => {
+        page.clock.setTimeout(() => { if (page.touched) put({ song: track, playing: true }, 0); }, 1000);   // it has to load
+      });
+      if (sel.includes("control-button-playpause")) return el("", { "aria-label": bar.playing ? "Pause" : "Play" }, bar.press);
+      if (sel.includes("playback-position")) return el(clock(time()));
+      if (sel.includes("playback-duration")) return el("10:00");
+      if (sel.includes("now-playing") && sel.includes("/track/") && bar.song) return el(`song ${bar.song}`, { href: `/track/${bar.song}` });
+      return null;
+    },
+  });
+  bar.from = page.clock.now;
+  page.adapter.seek = (t) => put({}, t);
+  page.bar = bar;
   return page;
 }

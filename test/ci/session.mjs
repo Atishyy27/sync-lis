@@ -184,6 +184,47 @@ try {
     // small drift is steered with up to 8 % on top of the room's speed
     check("the friend's player follows a change of speed", await until(async () => Math.abs((await rateOf(pageB)) - 1.5) < 0.13, 8000), String(await rateOf(pageB)));
   });
+
+  // Spotify's page, reduced to what the extension reads: a player bar that opens
+  // with the visitor's own last song, and the page's own play button.
+  await part("spotify", async ({ check, open }) => {
+    const pageFor = (own, playing) => `<!doctype html><title>Spotify</title><main>
+      <div data-testid="action-bar-row"><button data-testid="play-button">Play</button></div></main>
+      <div data-testid="now-playing-bar"><a href="/track/${own}">${own}</a></div>
+      <button data-testid="control-button-playpause" aria-label="${playing ? "Pause" : "Play"}"></button>
+      <span data-testid="playback-position">0:00</span><span data-testid="playback-duration">9:00</span>
+      <script>
+        const el = (id) => document.querySelector('[data-testid="' + id + '"]');
+        const main = el("control-button-playpause");
+        let at = 0;
+        main.onclick = () => main.setAttribute("aria-label", main.getAttribute("aria-label") === "Play" ? "Pause" : "Play");
+        el("play-button").onclick = () => setTimeout(() => {   // it has to load
+          const id = location.pathname.split("/").pop(), a = el("now-playing-bar").firstChild;
+          a.href = "/track/" + id; a.textContent = id; at = 0;
+          main.setAttribute("aria-label", "Pause");
+        }, 1500);
+        setInterval(() => {
+          if (main.getAttribute("aria-label") === "Pause") at++;
+          el("playback-position").textContent = Math.floor(at / 60) + ":" + String(at % 60).padStart(2, "0");
+        }, 1000);
+      </script>`;
+    const site = "https://open.spotify.com/**";
+    const serve = (who, own, playing) => who.ctx.route(site, (r) => r.fulfill({ contentType: "text/html", body: pageFor(own, playing) }));
+    await serve(A, "ROOM", true);
+    await serve(B, "OWN", false);
+
+    const pageA = await open(A, "https://open.spotify.com/track/ROOM");
+    const code = await startRoom(pageA);
+    await until(() => room(code).content?.key === "sp:track:ROOM", 8000);
+    const pageB = await open(B, linkTo(code));
+    check("the friend is taken to the room's song", await landed(pageB, "https://open.spotify.com/track/ROOM"), pageB.url());
+    const bar = () => pageB.evaluate(() => document.querySelector('[data-testid="now-playing-bar"] a').textContent);
+    check("which starts in their player", await until(async () => (await bar()) === "ROOM", 10000), await bar());
+    await sleep(3000);
+    check("and the room stays on it", room(code).content?.key === "sp:track:ROOM", JSON.stringify(room(code).content));
+    await A.ctx.unroute(site);
+    await B.ctx.unroute(site);
+  });
 } finally {
   for (const b of [A, B, ...others]) await b.ctx.close().catch(() => {});
   await relay.close();

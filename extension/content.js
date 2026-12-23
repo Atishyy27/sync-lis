@@ -259,12 +259,12 @@
         || document.querySelector('[data-testid="now-playing-widget"] a[href*="/track/"]')
         || document.querySelector('[data-testid="context-item-link"]');
     },
-    key() {
+    nowKey() {
       const a = this.nowPlayingLink();
       const m = a && a.getAttribute("href").match(/\/track\/([A-Za-z0-9]+)/);
-      if (m) return `sp:track:${m[1]}`;
-      return this.pageKey(); // whatever page you're on is followable
+      return m ? `sp:track:${m[1]}` : null;
     },
+    key() { return this.nowKey() || this.pageKey(); }, // whatever page you're on is followable
     url() {
       const k = this.key();
       if (!k) return location.href.split("?")[0];
@@ -464,10 +464,34 @@
     if (sendCmd(localPaused ? "pause" : "play")) soloToldAt = now;
   }
 
+  // Spotify opens every page with this person's own last song in the player bar.
+  // On the room's page that is a leftover, not something they put on for
+  // everyone, until the bar shows any other song.
+  let leftover = null, landed = false;
+  function onLeftover() {
+    if (adapter !== spotify || landed) return false;
+    const now = adapter.nowKey();
+    if (leftover === null) {
+      if (!now || !content || !content.key) return false;
+      if (now === content.key) { landed = true; return false; }
+      if (adapter.pageKey() !== content.key) return false;
+      leftover = now;
+    }
+    if (!now || now === leftover) return true;
+    landed = true;
+    return false;
+  }
+
   function onRoomContent() {
     // we are on the room's content already if keys match; otherwise the
-    // service worker navigates this tab â€” nothing to do here.
-    if (content && adapter.ensureContent) adapter.ensureContent();
+    // service worker navigates this tab â€” nothing to do here, except on Spotify, where
+    // the room's page is open and only its own play button is left to press.
+    // Once per try: a second press before the first has taken would stop it.
+    if (!onLeftover() || !content.key.startsWith("sp:track:") || reconciling) return;
+    blocked = playAsked && !clickedYet();
+    playAsked = true;
+    beginReconcile();
+    adapter.ensureContent();
   }
 
   // `pushed`: called with a state that has just come from the room. Between
@@ -614,7 +638,9 @@
 
   // report what this tab is playing so everyone else follows
   function reportContent() {
-    const key = adapter.key();
+    const arriving = onLeftover();
+    if (arriving && !(content && content.key === adapter.pageKey())) return;
+    const key = arriving ? content.key : adapter.key();
     if (!key || key === reportedKey || !port) return;
     // Deliberately NOT skipped during an ad. Which video this is, is perfectly
     // known while an ad plays; only the position is meaningless. Waiting for
@@ -628,8 +654,8 @@
       port.postMessage({
         type: "content",
         key,
-        url: adapter.url(),
-        title: adapter.title(),
+        url: arriving ? content.url : adapter.url(),
+        title: arriving ? content.title : adapter.title(),
         kind: adapter.kind,
         // Always zero. A player's reported position lags a track change by a
         // second or so, so carrying it over made every next song start where
