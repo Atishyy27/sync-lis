@@ -16,12 +16,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the last step goes back to the code before each fix
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run test:unit
+
+      # A unit test that passes without its fix checks nothing. For every commit
+      # since 4dab777 that changes code and unit tests, run those tests on the
+      # code before it: at least one has to fail.
+      - name: Each fix's tests must fail on the code before it
+        run: |
+          bad=0
+          for c in $(git rev-list --reverse --no-merges 4dab777..HEAD); do
+            tests=$(git diff --name-only "$c^" "$c" -- test/unit)
+            code=$(git diff --name-only "$c^" "$c" -- extension server.js worker/src)
+            if [ -z "$tests" ] || [ -z "$code" ]; then continue; fi
+            git checkout -q --detach "$c"
+            git checkout -q "$c^" -- extension server.js worker/src
+            echo "== $(git log -1 --format='%h %s' "$c")"
+            if node --test --test-force-exit --test-reporter=tap $tests > "$RUNNER_TEMP/red.log" 2>&1; then
+              echo "passes without the fix"; bad=1
+            else
+              grep -E -A1 "^not ok|^  error:|^# (tests|pass|fail) " "$RUNNER_TEMP/red.log" | grep -vE "^--|^  ---"
+            fi
+            git reset -q --hard
+          done
+          git checkout -q --detach "$GITHUB_SHA"
+          exit $bad
 
   browser:
     runs-on: ubuntu-latest
