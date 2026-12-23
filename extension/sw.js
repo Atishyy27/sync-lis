@@ -69,7 +69,9 @@ async function restoreSessions() {
       rejoinLater(tabId, s, r.server, r.name);
     }
     if (voiceTabId !== null && !sessions.has(voiceTabId)) stopVoice(voiceTabId);
-  } catch {}
+  } catch {
+    stopVoice(voiceTabId);   // no telling whose mic may be open: close it
+  }
   restored = true;
 }
 

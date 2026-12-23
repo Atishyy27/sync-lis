@@ -81,6 +81,10 @@ const RESTORES = {
   "the relay deleted the room": (w) => { w.relay.wipe(); w.wake(); },
   "the relay stays dead": (w) => { w.relay.ctl.refusing = true; w.wake(); },
   "the page can no longer be scripted": (w) => { w.fake.flags.failInject = true; w.wake(); },
+  "the saved rooms cannot be read": (w) => {
+    w.fake.flags.sessionRead = Promise.reject(new Error("storage failed"));
+    w.wake();
+  },
   "the person leaves during the restore": (w) => { w.wake(); w.agent.handle({ type: "leave" }); },
 };
 
