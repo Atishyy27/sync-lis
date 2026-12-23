@@ -705,7 +705,9 @@
     sendCmd("rate", r);
   };
 
-  // <video>-based sites report transport via events; Spotify is polled instead
+  // <video>-based sites report transport via events. Spotify has none we can
+  // trust; reconcile() sees a play or pause there by comparing, and knows which
+  // ones were its own.
   function attachVideo() {
     if (adapter === spotify) return;
     const v = adapter.el();
@@ -733,18 +735,6 @@
       v.addEventListener("waiting", onWaiting);
       v.addEventListener("playing", onResumeable);
       v.addEventListener("canplaythrough", onResumeable);
-    }
-  }
-
-  // Spotify has no media events we can trust: poll its transport instead
-  let lastPaused = null;
-  function pollSpotifyTransport() {
-    if (adapter !== spotify || !adapter.ready() || reconciling) return;
-    const paused = adapter.isPaused();
-    if (lastPaused === null) { lastPaused = paused; return; }
-    if (paused !== lastPaused) {
-      lastPaused = paused;
-      sendCmd(paused ? "pause" : "play");
     }
   }
 
@@ -869,7 +859,6 @@
   setInterval(() => {
     attachVideo();
     reportContent();
-    pollSpotifyTransport();
     reconcile();
     if (adapter.ready()) tell({ type: "pos", time: adapter.getTime() });
 

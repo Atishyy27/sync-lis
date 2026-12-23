@@ -339,3 +339,26 @@ test("[seek echo] following a jump in the room does not send one back", async ()
   assert.ok(apart(p) < 1);
   assert.equal(said(p.cmds()), "");
 });
+
+test("[spotify echo] following a pause in the room does not send one back", async () => {
+  const p = spotifyFriend({ song: "ROOM", playing: true });
+  await p.wait(8100);
+  const from = p.sent.length;
+  p.room.transport(true, p.room.time());
+  await p.wait(6000);
+  assert.equal(p.bar.playing, false);
+  p.room.transport(false, p.room.time());
+  await p.wait(6000);
+  assert.equal(p.bar.playing, true);
+  assert.equal(said(p.cmds(from)), "");
+});
+
+test("[spotify echo] a person's own pause is told to the room, once", async () => {
+  const p = spotifyFriend({ song: "ROOM", playing: true });
+  await p.wait(8100);
+  const from = p.sent.length;
+  p.bar.press();
+  await p.wait(6000);
+  assert.equal(p.cmds(from).map((m) => m.action).join(" "), "pause");
+  assert.equal(p.room.state.paused, true);
+});
