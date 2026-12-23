@@ -100,5 +100,6 @@ export function runAgent({ href = "https://example.com/watch" } = {}) {
     sent,
     deliver: (m) => port.deliver(m),
     find: (id) => html.all().find((e) => e.id === id) || null,
+    findClass: (c) => html.all().find((e) => e.classList.contains(c)) || null,
   };
 }

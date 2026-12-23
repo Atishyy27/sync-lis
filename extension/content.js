@@ -643,7 +643,10 @@
     if (room.countdownAt && room.countdownAt > Date.now()) {
       return ui.countdown(Math.ceil((room.countdownAt - Date.now()) / 1000));
     }
-    const waiting = (room.members || []).filter((m) => m.holding || m.arrived === false);
+    // A room that is playing is waiting for nobody, whatever the flags say:
+    // someone who never lands on the video must not keep a veil over it.
+    const waiting = !state || !state.paused ? []
+      : (room.members || []).filter((m) => m.holding || m.arrived === false);
     if (!waiting.length) return ui.hold(null, null, null);
 
     const names = waiting.map((m) => (m.id === room.meId ? "you" : m.name));
