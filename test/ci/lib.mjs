@@ -72,7 +72,20 @@ export async function launchExt(tag) {
   return { ctx, sw };
 }
 
-export const tabIdFor = (sw, urlPart) => sw.evaluate(async (u) => {
+// Stops the extension's service worker, as Chrome does to an idle one: the
+// Target.closeTarget command Chrome's own guide uses to test termination.
+// Playwright's handle to the worker is not reliable after this, so check the
+// result from the page and the relay.
+export async function stopWorker(ctx) {
+  const cdp = await ctx.browser().newBrowserCDPSession();
+  const { targetInfos } = await cdp.send("Target.getTargets");
+  const t = targetInfos.find((x) => x.type === "service_worker" && x.url.startsWith("chrome-extension://"));
+  if (!t) throw new Error("no extension service worker to stop");
+  await cdp.send("Target.closeTarget", { targetId: t.targetId });
+  await cdp.detach();
+}
+
+export const tabIdFor =(sw, urlPart) => sw.evaluate(async (u) => {
   const tabs = await chrome.tabs.query({});
   const t = tabs.find((x) => x.url && x.url.includes(u));
   return t ? t.id : null;
