@@ -130,6 +130,39 @@ try {
     const quiet = await startRoom(still);
     check("a host paused in the middle has a room paused in the middle", await until(() => room(quiet).state.paused && Math.abs(room(quiet).state.time - 30) < 1, 12000), JSON.stringify(room(quiet).state));
   });
+
+  await part("blocked", async ({ check, open, track }) => {
+    const pageA = await open(A, track);
+    await play(pageA, 5);
+    const code = await startRoom(pageA);
+    const from = relay.ctl.received.length;
+    const cmds = (since) => relay.ctl.received.slice(since).filter((m) => m.type === "syncCmd").map((m) => m.action);
+
+    const C = await launchExt("no-autoplay", { autoplay: false });
+    others.push(C);
+    const pageC = await open(C, linkTo(code));
+    await landed(pageC, track);
+    // page.evaluate counts as a click to Chrome, so look without it
+    const cdp = await C.ctx.newCDPSession(pageC);
+    const look = async (expression) => (await cdp.send("Runtime.evaluate", { expression, returnByValue: true })).result.value;
+    const paused = () => look(`document.querySelector("audio").paused`);
+    const line = () => look(`document.getElementById("sync-lis-root")?.shadowRoot.querySelector(".askclick.show")?.textContent || ""`);
+
+    check("the friend is told what to do", await until(async () => /click the page/i.test(await line()), 15000), await line());
+    await sleep(8000);
+    check("chrome did refuse to start the friend's player", (await paused()) === true);
+    check("that pauses nobody", !cmds(from).includes("pause") && !(await pageA.evaluate(() => document.querySelector("audio").paused)), cmds(from).join(" "));
+
+    const clicked = relay.ctl.received.length;
+    const before = await timeOf(pageA);
+    await pageC.mouse.click(300, 500);
+    check("one click starts it", await until(async () => (await paused()) === false, 6000));
+    await sleep(4000);
+    check("the line is gone", (await line()) === "", await line());
+    const gap = Math.abs((await timeOf(pageA)) - (await look(`document.querySelector("audio").currentTime`)));
+    check("the friend is where the host is", gap < 2.5, `${gap.toFixed(1)} s apart`);
+    check("and the host was not moved", cmds(clicked).length === 0 && (await timeOf(pageA)) > before, cmds(clicked).join(" "));
+  });
 } finally {
   for (const b of [A, B, ...others]) await b.ctx.close().catch(() => {});
   await relay.close();

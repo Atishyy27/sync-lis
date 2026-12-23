@@ -140,3 +140,71 @@ test("[position] back first in a room of two: the room keeps its place", async (
   assert.equal(said(p.cmds(from)), "");
   assert.equal(p.room.time(), 250);
 });
+
+// ---------- the browser wants a click first ----------
+
+const asksForClick = (p) => p.last("askClick")?.[1] === true;
+
+const blockedFriend = () =>
+  arrive({ paused: false, time: 300, members: [HOST, GUEST], touched: false, player: { mayStart: false } });
+
+test("[blocked] a player the browser will not start pauses nobody, and says what to do", async () => {
+  const p = blockedFriend();
+  await p.wait(20000);
+  assert.equal(said(p.cmds()), "");
+  assert.equal(p.room.state.paused, false);
+  assert.ok(asksForClick(p));
+});
+
+test("[blocked] a click anywhere starts it at the room's place", async () => {
+  const p = blockedFriend();
+  await p.wait(15000);
+  p.click();
+  await p.wait(4000);
+  assert.equal(p.media.paused, false);
+  assert.ok(apart(p) < 1, `room at ${p.room.time()}, player at ${p.media.currentTime}`);
+  assert.equal(said(p.cmds()), "");
+  assert.equal(asksForClick(p), false);
+});
+
+test("[blocked] pressing the player's own play button does not take the room back to zero", async () => {
+  const p = blockedFriend();
+  await p.wait(15000);
+  p.click();
+  p.media.play();
+  await p.wait(4000);
+  assert.ok(apart(p) < 1, `room at ${p.room.time()}, player at ${p.media.currentTime}`);
+  assert.equal(said(p.cmds()), "");
+});
+
+test("[blocked] a pause after that is a person's pause", async () => {
+  const p = blockedFriend();
+  await p.wait(10000);
+  p.click();
+  await p.wait(6000);
+  p.media.pause();
+  await p.wait(500);
+  assert.equal(p.room.state.paused, true);
+});
+
+test("[blocked] the host pausing meanwhile leaves nothing to click for", async () => {
+  const p = blockedFriend();
+  await p.wait(10000);
+  p.room.transport(true, 310);
+  await p.wait(1000);
+  assert.equal(asksForClick(p), false);
+  assert.equal(said(p.cmds()), "");
+});
+
+test("[blocked] a site whose play button cannot say it was refused, as on Netflix", async () => {
+  const url = "https://www.netflix.com/watch/81000000";
+  const p = openPage({ href: url, touched: false });
+  p.room.content = { key: "nf:81000000", url, title: "a film", kind: "netflix" };
+  p.room.meId = GUEST.id;
+  p.room.state = { paused: false, time: 300, at: p.clock.now, rate: 1 };
+  p.room.set({ members: [HOST, GUEST] });
+  await p.wait(15000);
+  assert.ok(p.posted.some((m) => m.action === "play"), "it did ask the player");
+  assert.equal(said(p.cmds()), "");
+  assert.ok(asksForClick(p));
+});

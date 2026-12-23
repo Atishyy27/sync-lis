@@ -40,13 +40,13 @@ function makeClock() {
 // Enough of an HTMLMediaElement: it runs on the clock and fires its events a
 // moment later, as a browser does. `moves` holds every position it was put at.
 class Media {
-  constructor(clock, { time = 0, playing = false } = {}) {
+  constructor(clock, { time = 0, playing = false, mayStart = true } = {}) {
     Object.assign(this, { clock, tagName: "VIDEO", duration: 3600, readyState: 4, seeking: false, volume: 1 });
     this.base = time;
     this.from = clock.now;
     this.paused = !playing;
     this.speed = 1;
-    this.mayStart = true;    // false: the browser wants a click first
+    this.mayStart = mayStart;   // false: the browser wants a click first
     this.moves = [];
     this.heard = {};
   }

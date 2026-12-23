@@ -55,6 +55,18 @@
     return best;
   }
 
+  // ---------- a player the browser will not start ----------
+  //
+  // Chrome refuses to start sound on a page nobody has clicked yet, which is
+  // exactly what a friend's page is when the room has just opened it. Such a
+  // player is paused without anyone having paused it.
+  let blocked = false;
+  let playAsked = false;   // we pressed play and have not seen it run yet
+  const clickedYet = () => {
+    const act = window.navigator && window.navigator.userActivation;
+    return !act || act.hasBeenActive;
+  };
+
   // ---------- adapters ----------
 
   const generic = {
@@ -70,7 +82,7 @@
     getTime() { const v = this.el(); return v ? v.currentTime : 0; },
     isPaused() { const v = this.el(); return !v || v.paused; },
     seek(t) { const v = this.el(); if (v) v.currentTime = Math.max(0, t); },
-    play() { const v = this.el(); if (v) v.play().catch(() => {}); },
+    play() { const v = this.el(); if (v) v.play().catch((e) => { if (e && e.name === "NotAllowedError") blocked = true; }); },
     pause() { const v = this.el(); if (v) v.pause(); },
     setRate(r) { const v = this.el(); if (v) v.playbackRate = r; },
     ensureContent() {},
@@ -473,11 +485,15 @@
     // including our own correction â€” so intent is detected by comparing state,
     // not by trusting events to arrive.
     const localPaused = adapter.isPaused();
+    const wasBlocked = blocked;
+    if (!localPaused) blocked = playAsked = false;
+    // not every site's play button can say that it was refused
+    else if (playAsked && !reconciling && !clickedYet()) blocked = true;
     if (lastSeenPaused === null) {
       lastSeenPaused = localPaused;
     } else if (localPaused !== lastSeenPaused) {
       lastSeenPaused = localPaused;
-      if (!reconciling) {
+      if (!reconciling && !blocked && !wasBlocked) {
         sendCmd(localPaused ? "pause" : "play");
         return; // their intent wins this round; the room will confirm it
       }
@@ -494,7 +510,7 @@
     if (here && level) settledKey = content.key;
     if (soloRoom()) {
       adapter.setRate(1);
-      if (pushed && here && !level && settledKey === content.key && onlyMe()) tellPosition(localPaused);
+      if (pushed && here && !blocked && !level && settledKey === content.key && onlyMe()) tellPosition(localPaused);
       return;
     }
 
@@ -519,6 +535,7 @@
 
     const exp = expectedTime();
     if (state.paused) {
+      blocked = playAsked = false;   // nothing to start
       if (!localPaused) { beginReconcile(); adapter.pause(); lastSeenPaused = true; }
       if (overTolerance(Math.abs(adapter.getTime() - state.time) > adapter.tolerance)) { beginReconcile(); adapter.seek(state.time); }
       adapter.setRate(1);
@@ -526,7 +543,10 @@
     }
     if (localPaused) {
       beginReconcile();
-      if (Math.abs(adapter.getTime() - exp) > adapter.tolerance) adapter.seek(exp);
+      // While it is blocked, keep asking, so that a click anywhere is enough,
+      // and leave the seeking until it runs.
+      if (!blocked && Math.abs(adapter.getTime() - exp) > adapter.tolerance) adapter.seek(exp);
+      playAsked = true;
       adapter.play();
       lastSeenPaused = false;
       return;
@@ -550,6 +570,8 @@
   const counts = { play: 0, pause: 0, seeked: 0, sent: 0, dropped: 0, err: null };
 
   function sendCmd(action) {
+    // a player that is not allowed to run speaks for nobody
+    if (blocked) { counts.dropped++; return; }
     // YouTube plays an ad inside the SAME <video> element as the real
     // content (see isAd()'s comment). The instant the ad ends, that element
     // is mid-transition back to the resumed position — for a beat, isAd()
@@ -610,7 +632,15 @@
     } catch {}
   }
 
-  const onPlay = () => { counts.play++; lastSeenPaused = false; sendCmd("play"); };
+  const onPlay = () => {
+    counts.play++;
+    lastSeenPaused = false;
+    playAsked = false;
+    // The click that gets a blocked player going starts it wherever it stood.
+    // That is someone catching up with the room, not a place to take it to.
+    if (blocked) { blocked = false; reconcile(); return; }
+    sendCmd("play");
+  };
   const onPause = () => { counts.pause++; lastSeenPaused = true; sendCmd("pause"); };
   const onSeeked = () => {
     counts.seeked++;
@@ -845,6 +875,7 @@
   // countdown, drift, and the race track need a faster tick than the sync loop
   setInterval(() => {
     paintStatus();
+    if (ui && ui.root) ui.askClick(blocked && !!state);
     if (ui && ui.panel && room) ui.renderRoom(state, content, room, offset);
     publishDebug();
   }, 400);
@@ -885,6 +916,10 @@
       }
     }, 20);
   }
+
+  // a click is what a blocked player was waiting for; a beat later, so that a
+  // click on the player itself has already done what it does
+  document.addEventListener("click", () => { if (blocked) setTimeout(reconcile, 250); }, true);
 
   document.addEventListener("visibilitychange", () => {
     tell({ type: "away", away: document.hidden });

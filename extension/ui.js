@@ -37,6 +37,15 @@
 .sub { font-size: 13px; color: #9a9184; margin-top: 14px; }
 .count { font-size: 108px; font-weight: 200; color: #ece7df; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: -4px; }
 
+/* the browser wants a click before it lets this page make a sound */
+.askclick {
+  position: absolute; top: 16px; left: 50%; transform: translateX(-50%); display: none;
+  max-width: 80vw; padding: 10px 16px; border-radius: 8px;
+  background: #ffb454; color: #241300; font-size: 14px; font-weight: 600; text-align: center;
+  box-shadow: 0 4px 18px rgba(0,0,0,.35);
+}
+.askclick.show { display: block; }
+
 /* ---------- reactions / big / secret (unchanged) ---------- */
 .float { position: absolute; font-size: 40px; animation: rise 2.2s ease-out forwards; }
 @keyframes rise { 0% { opacity: 0; transform: translateY(0) scale(.6); } 15% { opacity: 1; transform: translateY(-18px) scale(1.15); } 100% { opacity: 0; transform: translateY(-230px) scale(1); } }
@@ -277,7 +286,7 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
   const ui = {
     root: null, sh: null, wrap: null,
     endedRoot: null,
-    veil: null, holdcard: null,
+    veil: null, holdcard: null, clickLine: null,
     tab: null, panel: null, pbody: null,
     stream: null, typingEl: null, drawer: null,
     sheet: null,
@@ -311,6 +320,11 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
       this.wrap.appendChild(this.veil);
       this.wrap.appendChild(this.buildDock());
       this.wrap.appendChild(this.buildSheet());
+
+      this.clickLine = document.createElement("div");
+      this.clickLine.className = "askclick";
+      this.clickLine.textContent = "Click the page once to start playing.";
+      this.wrap.appendChild(this.clickLine);
 
       this.sh.append(style, this.wrap);
 
@@ -906,6 +920,9 @@ button:focus-visible, .jamrow input:focus-visible, .dmini input:focus-visible, .
         `<div class="kicker">${esc(kicker)}</div>` +
         `<div class="line">${esc(lead)} <em>${esc(who)}</em></div>` +
         (sub ? `<div class="sub">${esc(sub)}</div>` : "");
+    },
+    askClick(on) {
+      this.clickLine.classList.toggle("show", on);
     },
     countdown(n) {
       if (!this.root) return;
