@@ -17,6 +17,12 @@
 // content.js tab reports its position every 2s while a room is open, so a
 // mid-session hibernation is unlikely — but the storage-backed design means
 // correctness doesn't depend on that being true.
+//
+// Those position reports are the one thing NOT written. Where the room is comes
+// from sr.state (a time, when it was set, and a speed), written whenever it
+// changes; the reports only place people on the panel and are resent within 2 s.
+// Writing them cost 5,400 of the free plan's 100,000 daily row writes per hour
+// that two people watched.
 
 import { DurableObject } from "cloudflare:workers";
 
@@ -391,10 +397,11 @@ ${sr
     await this.syncSend(sr, { type: "syncSaid", text, at: Date.now() });
   }
 
-  async syncBroadcast(sr) {
+  // `save` is false only where nothing worth keeping has changed.
+  async syncBroadcast(sr, save = true) {
     clearTimeout(this.coalesce.get(sr.code));
     this.coalesce.delete(sr.code);
-    await this.saveRoom(sr);
+    if (save) await this.saveRoom(sr);
     const members = Object.values(sr.membersMeta).map((m) => ({
       id: m.id, name: m.name, avatar: m.avatar,
       holding: m.holding, ready: m.ready, pos: m.pos,
@@ -412,13 +419,13 @@ ${sr
   // person's player and tab return to it now instead of drifting.
   async refuseLocked(ws, sr) {
     try { ws.send(JSON.stringify({ type: "syncNote", text: "Controls are locked by the host." })); } catch {}
-    return this.syncBroadcast(sr);
+    return this.syncBroadcast(sr, false);
   }
 
   // position pings shouldn't cost a broadcast each; coalesce them
   syncBroadcastSoon(sr) {
     if (this.coalesce.has(sr.code)) return;
-    this.coalesce.set(sr.code, setTimeout(() => { this.syncBroadcast(sr).catch(() => {}); }, 2000));
+    this.coalesce.set(sr.code, setTimeout(() => { this.syncBroadcast(sr, false).catch(() => {}); }, 2000));
   }
 
   // the grace period expiring has to wake the room by itself
@@ -428,8 +435,9 @@ ${sr
     this.graceTimers.set(sr.code, setTimeout(async () => {
       const cur = await this.getRoom(code);
       if (!cur) return;
+      const { state, heldPlaying } = cur;
       applyHolds(cur);
-      await this.syncBroadcast(cur);
+      await this.syncBroadcast(cur, cur.state !== state || cur.heldPlaying !== heldPlaying);
     }, ARRIVAL_GRACE_MS + 200));
   }
 
@@ -571,7 +579,6 @@ ${sr
       case "syncPos": {
         const t = Number(msg.time);
         if (isFinite(t)) me.pos = Math.round(t * 10) / 10;
-        await this.saveRoom(sr); // deferred broadcast below must not lose this to hibernation
         return this.syncBroadcastSoon(sr);
       }
       // who you are is changeable after joining: people arrive through a
