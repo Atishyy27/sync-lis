@@ -372,7 +372,7 @@
   let lastObserved = null;   // where the player was last time we looked
   let lastObservedAt = 0;
   let overToleranceSince = 0; // debounce for hard-seek-only sources (see reconcile)
-  let wasAd = false;    // was an ad showing the last time sendCmd looked?
+  let wasAd = false;    // was an ad showing the last time we looked?
   let adEndedAt = 0;    // when isAd() was last seen flip from true to false
 
   // Whether this player may speak for the room. The room's position is the truth
@@ -569,6 +569,15 @@
 
   const counts = { play: 0, pause: 0, seeked: 0, sent: 0, dropped: 0, err: null };
 
+  // True while an ad shows and for a beat after it. Looked at on a timer too:
+  // an ad does not always fire an event of its own, and then its end would go
+  // unseen.
+  function inAd() {
+    if (adapter.isAd()) wasAd = true;
+    else if (wasAd) { wasAd = false; adEndedAt = Date.now(); }
+    return wasAd || Date.now() - adEndedAt < 1500;
+  }
+
   function sendCmd(action, rate) {
     // a player that is not allowed to run speaks for nobody
     if (blocked) { counts.dropped++; return; }
@@ -582,9 +591,7 @@
     // video once it actually resumed — back to the start. Held off for a
     // beat after isAd() is observed flipping false, the same way a seek the
     // user just started is held off in reconcile().
-    if (adapter.isAd()) { wasAd = true; counts.dropped++; return; }
-    if (wasAd) { wasAd = false; adEndedAt = Date.now(); }
-    if (reconciling || !port || Date.now() - adEndedAt < 1500) { counts.dropped++; return; }
+    if (inAd() || reconciling || !port) { counts.dropped++; return; }
     // Never speak for content the room hasn't confirmed yet. If the page has
     // already moved to a new track but the room still shows the old one, a
     // position read right now belongs to nothing the room recognises — this
@@ -646,8 +653,10 @@
     counts.seeked++;
     if (state && Math.abs(adapter.getTime() - expectedTime()) > 0.75) sendCmd("seek");
   };
-  // reaching the end moves the jam along to the next pick
+  // reaching the end moves the jam along to the next pick; the end of an ad,
+  // which plays in the same element, does not
   const onEnded = () => {
+    if (inAd()) return;
     if (state && content) tell({ type: "ended", key: content.key });
   };
   const onWaiting = () => setHold(true);
@@ -876,6 +885,7 @@
 
   // countdown, drift, and the race track need a faster tick than the sync loop
   setInterval(() => {
+    inAd();
     paintStatus();
     if (ui && ui.root) ui.askClick(blocked && !!state);
     if (ui && ui.panel && room) ui.renderRoom(state, content, room, offset);

@@ -240,3 +240,36 @@ test("[speed] a video that loads, or an ad, does not set the room's speed", asyn
   assert.equal(p.room.state.rate, 1.5, "after an ad");
   assert.ok(near(p.media.playbackRate, 1.5));
 });
+
+// ---------- ads ----------
+
+test("[ads] the end of an ad does not end the video for the room", async () => {
+  const p = await hostAlone({ time: 300, playing: true }, "https://www.youtube.com/watch?v=one");
+  const ends = () => p.sent.filter((m) => m.type === "ended").length;
+  p.ad = true;
+  await p.wait(5000);
+  p.media.fire("ended");
+  await p.wait(100);
+  assert.equal(ends(), 0, "while it still shows");
+  p.ad = false;
+  p.media.fire("ended");
+  await p.wait(100);
+  assert.equal(ends(), 0, "as it goes away");
+  await p.wait(5000);
+  p.media.fire("ended");
+  await p.wait(100);
+  assert.equal(ends(), 1, "the video's own end still counts");
+});
+
+test("[ads] an ad that fired no event does not leave its place in the room", async () => {
+  const p = await hostAlone({ time: 300, playing: true }, "https://www.youtube.com/watch?v=one");
+  p.room.set({ members: [HOST, GUEST] });
+  await p.wait(3000);
+  const from = p.sent.length;
+  p.ad = true;
+  await p.wait(5000);
+  p.ad = false;
+  p.media.currentTime = 0;           // the player on its way back to the video
+  await p.wait(300);
+  assert.equal(said(p.cmds(from)), "");
+});
