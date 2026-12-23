@@ -75,3 +75,21 @@ test("after the login page the tab still follows the room to the next thing, and
   await w.roomIs(NETFLIX);
   assert.deepEqual(w.sentTo(), [NETFLIX.url, SONG.url, NETFLIX.url]);
 });
+
+test("a link pasted into up next opens in a room where nothing was on", async (t) => {
+  const w = await inRoom(t);
+  w.agent.handle({ type: "queueAdd", url: SONG.url });    // through the relay, which cannot name it yet
+  assert.ok(await waitFor(() => w.sentTo().length), "the tab is taken to it");
+  assert.equal(w.s.content.key, null);
+  assert.deepEqual(w.sentTo(), [SONG.url]);
+});
+
+test("a pasted link that the site redirects is opened once, not over and over", async (t) => {
+  const w = await inRoom(t);
+  const short = { key: null, url: "https://youtu.be/abc", title: "youtu · abc", kind: "generic" };
+  await w.roomIs(short);
+  w.tab.url = "https://www.youtube.com/watch?v=abc";
+  w.sw.advance(6000);
+  await w.roomIs(short);
+  assert.deepEqual(w.sentTo(), [short.url]);
+});

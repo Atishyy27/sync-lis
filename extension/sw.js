@@ -188,7 +188,9 @@ async function followContent(tabId, s) {
   // s.nav is the last attempt, and says nothing about any other content
   if (s.nav && (!c || s.nav.url !== c.url)) s.nav = null;
   if (!c || !c.url) return;
-  if (c.key === s.agentKey) return;  // already watching it
+  // already watching it. A pasted link has no key until a player names it, and
+  // a tab with nothing on has none either: two blanks are not a match.
+  if (c.key && c.key === s.agentKey) return;
   // Rejoining a room you never really left should not reload your tab. The
   // agent has not reported yet at this point, so the URL is what we have.
   let tab = null;
