@@ -214,7 +214,7 @@ async function followContent(tabId, s) {
     if (tab && tab.url !== s.nav.from) return;
   }
   // a page still loading is the one a lost race would leave the tab on
-  s.nav = { url: c.url, from: tab && (tab.pendingUrl || tab.url), at: Date.now() };
+  s.nav = { url: c.url, from: tab && (tab.pendingUrl || tab.url), at: Date.now(), left: new Set(s.ports) };
   try {
     await chrome.tabs.update(tabId, { url: c.url });
   } catch {
@@ -623,9 +623,11 @@ chrome.runtime.onConnect.addListener((port) => {
       remember(tabId, s);
     }
     // The page this tab is being taken off can still report what it had on, and
-    // passing that along would pull the whole room back to it.
-    if (m.type === "content" && s.nav && s.nav.from && m.url
-        && Date.now() - s.nav.at < NAV_RETRY_MS && sameUrl(m.url, s.nav.from)) return;
+    // passing that along would pull the whole room back to it. It is known by
+    // its port: the address it reports is often not the one the tab shows
+    // (&list=, or a Spotify playlist), and the next page has a port of its own.
+    if (m.type === "content" && s.nav && s.nav.left.has(port)
+        && Date.now() - s.nav.at < NAV_RETRY_MS) return;
     // what the page has on is worth knowing with the socket down too: the
     // rejoin must not claim to be on something the tab has moved off
     if (m.type === "content" && s.agentKey !== m.key) {

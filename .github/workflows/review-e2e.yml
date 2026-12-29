@@ -46,6 +46,11 @@ jobs:
             if [ -z "$tests" ] || [ -z "$code" ]; then continue; fi
             git checkout -q --detach "$c"
             git checkout -q "$c^" -- extension server.js worker/src
+            # this one's own test was written in a later commit
+            case "$c" in 28501b6*)
+              tests=test/unit/relay-rules.test.mjs
+              git checkout -q "$GITHUB_SHA" -- test ;;
+            esac
             echo "== $(git log -1 --format='%h %s' "$c")"
             if node --test --test-force-exit --test-reporter=tap $tests > "$RUNNER_TEMP/red.log" 2>&1; then
               echo "passes without the fix"; bad=1

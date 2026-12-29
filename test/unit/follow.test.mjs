@@ -124,8 +124,12 @@ test("if the relay never takes it, the tab goes back to the room after three sec
   assert.deepEqual(w.sentTo(), [NETFLIX.url]);
 });
 
-test("the page a joining tab is taken off cannot pull the room back to it", async (t) => {
-  const w = await inRoom(t, SONG.url);
+for (const [what, from] of [
+  ["", SONG.url],
+  [", with more in its address than it reports", SONG.url + "&list=PL1&pp=x"],
+  [", playing from a playlist page", "https://open.spotify.com/playlist/1"],
+]) test("the page a joining tab is taken off cannot pull the room back to it" + what, async (t) => {
+  const w = await inRoom(t, from);
   const sent = [];
   const send = w.s.ws.send.bind(w.s.ws);
   w.s.ws.send = (m) => { sent.push(JSON.parse(m)); send(m); };
@@ -135,9 +139,22 @@ test("the page a joining tab is taken off cannot pull the room back to it", asyn
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(sent.some((m) => m.type === "syncContent"), false, "the room is not told about the old page");
   w.tab.url = NETFLIX.url;
-  w.agent.handle({ type: "content", ...NETFLIX, time: 0 });   // the new page, arrived
+  const next = w.fake.connectAgent(TAB);
+  next.handle({ type: "content", ...NETFLIX, time: 0 });      // the new page, arrived
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(sent.filter((m) => m.type === "syncContent").map((m) => m.key).join(), NETFLIX.key);
+});
+
+test("pressing Back right after the room moved the tab is passed along", async (t) => {
+  const w = await inRoom(t, SONG.url);
+  const sent = [];
+  const send = w.s.ws.send.bind(w.s.ws);
+  w.s.ws.send = (m) => { sent.push(JSON.parse(m)); send(m); };
+  await w.roomIs(NETFLIX);
+  const back = w.fake.connectAgent(TAB);                      // the old address, loaded anew
+  back.handle({ type: "content", ...SONG, time: 0 });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(sent.filter((m) => m.type === "syncContent").map((m) => m.key).join(), SONG.key);
 });
 
 test("putting something on is still passed along once the move is over", async (t) => {
