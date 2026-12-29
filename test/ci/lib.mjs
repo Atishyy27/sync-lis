@@ -59,13 +59,14 @@ export async function startFixture() {
   return { stats, port: server.address().port, origin: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => { server.close(r); server.closeAllConnections?.(); }) };
 }
 
-export async function launchExt(tag) {
+// `autoplay: false` leaves Chrome's own rule in place: no sound before a click.
+export async function launchExt(tag, { autoplay = true } = {}) {
   const dir = path.join(os.tmpdir(), `synclis-ci-${tag}-${process.pid}`);
   fs.rmSync(dir, { recursive: true, force: true });
   const ctx = await chromium.launchPersistentContext(dir, {
     channel: "chromium",
     headless: true,
-    args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`, "--autoplay-policy=no-user-gesture-required", "--mute-audio"],
+    args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`, ...(autoplay ? ["--autoplay-policy=no-user-gesture-required"] : []), "--mute-audio"],
   });
   let [sw] = ctx.serviceWorkers();
   if (!sw) sw = await ctx.waitForEvent("serviceworker", { timeout: 30000 });

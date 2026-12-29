@@ -55,6 +55,18 @@
     return best;
   }
 
+  // ---------- a player the browser will not start ----------
+  //
+  // Chrome refuses to start sound on a page nobody has clicked yet, which is
+  // exactly what a friend's page is when the room has just opened it. Such a
+  // player is paused without anyone having paused it.
+  let blocked = false;
+  let playAsked = false;   // we pressed play and have not seen it run yet
+  const clickedYet = () => {
+    const act = window.navigator && window.navigator.userActivation;
+    return !act || act.hasBeenActive;
+  };
+
   // ---------- adapters ----------
 
   const generic = {
@@ -70,7 +82,7 @@
     getTime() { const v = this.el(); return v ? v.currentTime : 0; },
     isPaused() { const v = this.el(); return !v || v.paused; },
     seek(t) { const v = this.el(); if (v) v.currentTime = Math.max(0, t); },
-    play() { const v = this.el(); if (v) v.play().catch(() => {}); },
+    play() { const v = this.el(); if (v) v.play().catch((e) => { if (e && e.name === "NotAllowedError") blocked = true; }); },
     pause() { const v = this.el(); if (v) v.pause(); },
     setRate(r) { const v = this.el(); if (v) v.playbackRate = r; },
     ensureContent() {},
@@ -247,12 +259,12 @@
         || document.querySelector('[data-testid="now-playing-widget"] a[href*="/track/"]')
         || document.querySelector('[data-testid="context-item-link"]');
     },
-    key() {
+    nowKey() {
       const a = this.nowPlayingLink();
       const m = a && a.getAttribute("href").match(/\/track\/([A-Za-z0-9]+)/);
-      if (m) return `sp:track:${m[1]}`;
-      return this.pageKey(); // whatever page you're on is followable
+      return m ? `sp:track:${m[1]}` : null;
     },
+    key() { return this.nowKey() || this.pageKey(); }, // whatever page you're on is followable
     url() {
       const k = this.key();
       if (!k) return location.href.split("?")[0];
@@ -360,8 +372,17 @@
   let lastObserved = null;   // where the player was last time we looked
   let lastObservedAt = 0;
   let overToleranceSince = 0; // debounce for hard-seek-only sources (see reconcile)
-  let wasAd = false;    // was an ad showing the last time sendCmd looked?
+  let wasAd = false;    // was an ad showing the last time we looked?
   let adEndedAt = 0;    // when isAd() was last seen flip from true to false
+
+  // Whether this player may speak for the room. The room's position is the truth
+  // for whoever arrives, so a page earns this per video: it was level with the
+  // room once, or it put the video on with nobody else there.
+  let settledKey = null;
+  let contentSince = 0;      // when the room moved to this video, as seen here
+  let lastMeId = null;       // a new id for me means the connection was replaced
+  let wasAlone = false;
+  let soloToldAt = 0;
 
   const ui = window.__syncLisUI;
 
@@ -390,6 +411,7 @@
 
   function beginReconcile() {
     reconciling = true;
+    lastObserved = null;   // where the player was before we moved it says nothing now
     clearTimeout(reconcileTimer);
     reconcileTimer = setTimeout(() => { reconciling = false; }, 1200);
   }
@@ -402,13 +424,80 @@
     return others.length === 0;
   }
 
-  function onRoomContent() {
-    // we are on the room's content already if keys match; otherwise the
-    // service worker navigates this tab â€” nothing to do here.
-    if (content && adapter.ensureContent) adapter.ensureContent();
+  // Stricter than soloRoom(): the relay has said that I am here and nobody else
+  // is. The member list is empty for a moment after a join, which says nothing.
+  function onlyMe() {
+    const members = (room && room.members) || [];
+    return members.length === 1 && members[0].id === room.meId;
   }
 
-  function reconcile() {
+  // Called with every push from the room, before anything acts on it.
+  function noteRoom(hadState, keyBefore) {
+    const key = content && content.key;
+    // the first word from a room, also when this page has been in one before
+    if (!hadState) { settledKey = null; lastMeId = null; }
+    if (key !== keyBefore) {
+      contentSince = Date.now();
+      // Only a change this page saw happen counts. Finding a video already in
+      // the room is an arrival, also in a held room with nobody inside.
+      if (hadState && key && key === reportedKey && onlyMe()) settledKey = key;
+    }
+    if (!room || !(room.members || []).length) return;
+    // Back after a drop. If I was alone before and am alone now, the room only
+    // stood still and I am still right. Otherwise it may have moved without me.
+    if (lastMeId !== null && room.meId !== lastMeId && !(wasAlone && onlyMe())) {
+      settledKey = null;
+      contentSince = Date.now();
+    }
+    lastMeId = room.meId;
+    wasAlone = onlyMe();
+  }
+
+  // Alone, the room has nothing to correct this player against, but it has to
+  // know where the player is: the next person lands on the room's position, and
+  // this player is held to it from then on. A relay starts every video at zero.
+  function tellPosition(localPaused) {
+    const now = Date.now();
+    // for a moment after a change of video the player still reads the last one
+    if (now - contentSince < 3000) return;
+    // every report is a line in the chat, so drift alone does not get many
+    if (now - soloToldAt < (localPaused !== state.paused ? 1500 : 10000)) return;
+    if (sendCmd(localPaused ? "pause" : "play")) soloToldAt = now;
+  }
+
+  // Spotify opens every page with this person's own last song in the player bar.
+  // On the room's page that is a leftover, not something they put on for
+  // everyone, until the bar shows any other song.
+  let leftover = null, landed = false;
+  function onLeftover() {
+    if (adapter !== spotify || landed) return false;
+    const now = adapter.nowKey();
+    if (leftover === null) {
+      if (!now || !content || !content.key) return false;
+      if (now === content.key) { landed = true; return false; }
+      if (adapter.pageKey() !== content.key) return false;
+      leftover = now;
+    }
+    if (!now || now === leftover) return true;
+    landed = true;
+    return false;
+  }
+
+  function onRoomContent() {
+    // we are on the room's content already if keys match; otherwise the
+    // service worker navigates this tab â€” nothing to do here, except on Spotify, where
+    // the room's page is open and only its own play button is left to press.
+    // Once per try: a second press before the first has taken would stop it.
+    if (!onLeftover() || !content.key.startsWith("sp:track:") || reconciling) return;
+    blocked = playAsked && !clickedYet();
+    playAsked = true;
+    beginReconcile();
+    adapter.ensureContent();
+  }
+
+  // `pushed`: called with a state that has just come from the room. Between
+  // pushes `room` may be out of date, and only the relay knows who is here.
+  function reconcile(pushed) {
     if (!state || !adapter.ready()) return;
     if (adapter.isAd()) { adapter.setRate(1); return; }  // hold through ads
     // never fight a seek that's still in flight â€” it's about to become the
@@ -421,11 +510,15 @@
     // including our own correction â€” so intent is detected by comparing state,
     // not by trusting events to arrive.
     const localPaused = adapter.isPaused();
+    const wasBlocked = blocked;
+    if (!localPaused) blocked = playAsked = false;
+    // not every site's play button can say that it was refused
+    else if (playAsked && !reconciling && !clickedYet()) blocked = true;
     if (lastSeenPaused === null) {
       lastSeenPaused = localPaused;
     } else if (localPaused !== lastSeenPaused) {
       lastSeenPaused = localPaused;
-      if (!reconciling) {
+      if (!reconciling && !blocked && !wasBlocked) {
         sendCmd(localPaused ? "pause" : "play");
         return; // their intent wins this round; the room will confirm it
       }
@@ -434,10 +527,17 @@
     // Nobody else is in the room: there is no drift to correct, only a
     // network round-trip's worth of lag between our own reported position and
     // our own live one. Correcting against that echo is exactly what was
-    // producing audible seeks and playback-rate wobble while watching alone —
-    // still report play/pause above (kept the room's state right for whoever
-    // joins next), just skip acting on it.
-    if (soloRoom()) { adapter.setRate(1); return; }
+    // producing audible seeks and playback-rate wobble while watching alone.
+    // The room follows this player instead, for whoever joins next.
+    const here = content && content.key && content.key === adapter.key();
+    const level = localPaused === state.paused
+      && Math.abs(adapter.getTime() - expectedTime()) <= adapter.tolerance;
+    if (here && level) settledKey = content.key;
+    if (soloRoom()) {
+      adapter.setRate(roomRate());
+      if (pushed && here && !blocked && !level && settledKey === content.key && onlyMe()) tellPosition(localPaused);
+      return;
+    }
 
     // A source with no smooth-correction path (canRate:false — today just
     // Spotify) can only fix drift with a hard, audible seek. Its position
@@ -460,6 +560,7 @@
 
     const exp = expectedTime();
     if (state.paused) {
+      blocked = playAsked = false;   // nothing to start
       if (!localPaused) { beginReconcile(); adapter.pause(); lastSeenPaused = true; }
       if (overTolerance(Math.abs(adapter.getTime() - state.time) > adapter.tolerance)) { beginReconcile(); adapter.seek(state.time); }
       adapter.setRate(1);
@@ -467,7 +568,10 @@
     }
     if (localPaused) {
       beginReconcile();
-      if (Math.abs(adapter.getTime() - exp) > adapter.tolerance) adapter.seek(exp);
+      // While it is blocked, keep asking, so that a click anywhere is enough,
+      // and leave the seeking until it runs.
+      if (!blocked && Math.abs(adapter.getTime() - exp) > adapter.tolerance) adapter.seek(exp);
+      playAsked = true;
       adapter.play();
       lastSeenPaused = false;
       return;
@@ -490,7 +594,18 @@
 
   const counts = { play: 0, pause: 0, seeked: 0, sent: 0, dropped: 0, err: null };
 
-  function sendCmd(action) {
+  // True while an ad shows and for a beat after it. Looked at on a timer too:
+  // an ad does not always fire an event of its own, and then its end would go
+  // unseen.
+  function inAd() {
+    if (adapter.isAd()) wasAd = true;
+    else if (wasAd) { wasAd = false; adEndedAt = Date.now(); }
+    return wasAd || Date.now() - adEndedAt < 1500;
+  }
+
+  function sendCmd(action, rate) {
+    // a player that is not allowed to run speaks for nobody
+    if (blocked) { counts.dropped++; return; }
     // YouTube plays an ad inside the SAME <video> element as the real
     // content (see isAd()'s comment). The instant the ad ends, that element
     // is mid-transition back to the resumed position — for a beat, isAd()
@@ -501,18 +616,22 @@
     // video once it actually resumed — back to the start. Held off for a
     // beat after isAd() is observed flipping false, the same way a seek the
     // user just started is held off in reconcile().
-    if (adapter.isAd()) { wasAd = true; counts.dropped++; return; }
-    if (wasAd) { wasAd = false; adEndedAt = Date.now(); }
-    if (reconciling || !port || Date.now() - adEndedAt < 1500) { counts.dropped++; return; }
+    if (inAd() || reconciling || !port) { counts.dropped++; return; }
     // Never speak for content the room hasn't confirmed yet. If the page has
     // already moved to a new track but the room still shows the old one, a
     // position read right now belongs to nothing the room recognises — this
     // is exactly the gap where a stale time reading (Spotify's transport
     // sometimes lags its own track change by a render or two) gets sent.
     if (content && adapter.key() && content.key !== adapter.key()) { counts.dropped++; return; }
+    // Someone who has just arrived is not on the room's position yet, and a page
+    // that starts its player by itself looks like a person pressing play at zero.
+    // The room places them first. Not for ever, or a player that can never get
+    // level would leave its person without controls.
+    if (content && content.key && settledKey !== content.key && Date.now() - contentSince < 10000) { counts.dropped++; return; }
     try {
-      port.postMessage({ type: "cmd", action, time: adapter.getTime(), key: content && content.key });
+      port.postMessage({ type: "cmd", action, time: adapter.getTime(), key: content && content.key, rate });
       counts.sent++;
+      return true;
     } catch (e) {
       counts.err = String(e && e.message || e);
     }
@@ -521,7 +640,9 @@
   // report what this tab is playing so everyone else follows
   function reportContent() {
     if (!state) return;   // not in a room (yet): nobody to tell
-    const key = adapter.key();
+    const arriving = onLeftover();
+    if (arriving && !(content && content.key === adapter.pageKey())) return;
+    const key = arriving ? content.key : adapter.key();
     if (!key || key === reportedKey || !port) return;
     // Deliberately NOT skipped during an ad. Which video this is, is perfectly
     // known while an ad plays; only the position is meaningless. Waiting for
@@ -535,8 +656,8 @@
       port.postMessage({
         type: "content",
         key,
-        url: adapter.url(),
-        title: adapter.title(),
+        url: arriving ? content.url : adapter.url(),
+        title: arriving ? content.title : adapter.title(),
         kind: adapter.kind,
         // Always zero. A player's reported position lags a track change by a
         // second or so, so carrying it over made every next song start where
@@ -546,14 +667,24 @@
     } catch {}
   }
 
-  const onPlay = () => { counts.play++; lastSeenPaused = false; sendCmd("play"); };
+  const onPlay = () => {
+    counts.play++;
+    lastSeenPaused = false;
+    playAsked = false;
+    // The click that gets a blocked player going starts it wherever it stood.
+    // That is someone catching up with the room, not a place to take it to.
+    if (blocked) { blocked = false; reconcile(); return; }
+    sendCmd("play");
+  };
   const onPause = () => { counts.pause++; lastSeenPaused = true; sendCmd("pause"); };
   const onSeeked = () => {
     counts.seeked++;
     if (state && Math.abs(adapter.getTime() - expectedTime()) > 0.75) sendCmd("seek");
   };
-  // reaching the end moves the jam along to the next pick
+  // reaching the end moves the jam along to the next pick; the end of an ad,
+  // which plays in the same element, does not
   const onEnded = () => {
+    if (inAd()) return;
     if (state && content) tell({ type: "ended", key: content.key });
   };
   const onWaiting = () => setHold(true);
@@ -565,15 +696,19 @@
   // Someone changing the speed changes it for the room. Our own drift nudges
   // are always a multiple of the room's speed, so they are ignored here.
   const onRateChange = () => {
-    if (reconciling || !watched || !state) return;
+    if (!watched || !state) return;
+    // An ad, and a video that is only just loading, set a speed of their own.
+    if (adapter.isAd() || watched.readyState < 1) return;
     const r = watched.playbackRate;
     const base = roomRate();
     if (Math.abs(r - base * 0.92) < 0.01 || Math.abs(r - base * 1.08) < 0.01) return;
     if (Math.abs(r - base) < 0.01) return;
-    tell({ type: "cmd", action: "rate", rate: r, time: adapter.getTime(), key: content && content.key });
+    sendCmd("rate", r);
   };
 
-  // <video>-based sites report transport via events; Spotify is polled instead
+  // <video>-based sites report transport via events. Spotify has none we can
+  // trust; reconcile() sees a play or pause there by comparing, and knows which
+  // ones were its own.
   function attachVideo() {
     if (adapter === spotify) return;
     const v = adapter.el();
@@ -601,18 +736,6 @@
       v.addEventListener("waiting", onWaiting);
       v.addEventListener("playing", onResumeable);
       v.addEventListener("canplaythrough", onResumeable);
-    }
-  }
-
-  // Spotify has no media events we can trust: poll its transport instead
-  let lastPaused = null;
-  function pollSpotifyTransport() {
-    if (adapter !== spotify || !adapter.ready() || reconciling) return;
-    const paused = adapter.isPaused();
-    if (lastPaused === null) { lastPaused = paused; return; }
-    if (paused !== lastPaused) {
-      lastPaused = paused;
-      sendCmd(paused ? "pause" : "play");
     }
   }
 
@@ -663,14 +786,16 @@
     port = chrome.runtime.connect({ name: "sync-lis" });
     port.onMessage.addListener((msg) => {
       if (msg.type === "state") {
+        const hadState = !!state, keyBefore = content && content.key;
         state = msg.state;
         content = msg.content;
         offset = msg.offset;
         room = msg.room || null;
+        noteRoom(hadState, keyBefore);
         mountUI();
         if (ui) ui.renderRoom(state, content, room, offset);
         paintStatus();
-        reconcile();
+        reconcile(true);
       } else if (msg.type === "history") {
         if (ui) {
           ui.resetStream();
@@ -739,7 +864,6 @@
   setInterval(() => {
     attachVideo();
     reportContent();
-    pollSpotifyTransport();
     reconcile();
     if (adapter.ready()) tell({ type: "pos", time: adapter.getTime() });
 
@@ -758,7 +882,8 @@
         const predicted = lastObserved + ((Date.now() - lastObservedAt) / 1000) * roomRate();
         if (Math.abs(now - predicted) > 2) sendCmd("seek");
       }
-      lastObserved = now;
+      // a player on its way to where we sent it is no place to measure from
+      lastObserved = reconciling ? null : now;
       lastObservedAt = Date.now();
     } else {
       lastObserved = null;
@@ -782,7 +907,9 @@
 
   // countdown, drift, and the race track need a faster tick than the sync loop
   setInterval(() => {
+    inAd();
     paintStatus();
+    if (ui && ui.root) ui.askClick(blocked && !!state);
     if (ui && ui.panel && room) ui.renderRoom(state, content, room, offset);
     publishDebug();
   }, 400);
@@ -823,6 +950,10 @@
       }
     }, 20);
   }
+
+  // a click is what a blocked player was waiting for; a beat later, so that a
+  // click on the player itself has already done what it does
+  document.addEventListener("click", () => { if (blocked) setTimeout(reconcile, 250); }, true);
 
   document.addEventListener("visibilitychange", () => {
     tell({ type: "away", away: document.hidden });
