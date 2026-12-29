@@ -17,11 +17,46 @@
 // content.js tab reports its position every 2s while a room is open, so a
 // mid-session hibernation is unlikely — but the storage-backed design means
 // correctness doesn't depend on that being true.
+//
+// Those position reports are the one thing NOT written. Where the room is comes
+// from sr.state (a time, when it was set, and a speed), written whenever it
+// changes; the reports only place people on the panel and are resent within 2 s.
+// Writing them cost 5,400 of the free plan's 100,000 daily row writes per hour
+// that two people watched.
 
 import { DurableObject } from "cloudflare:workers";
 
 const ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const ARRIVAL_GRACE_MS = 20000;
+// How long after one player reports the end of an item the others may still be
+// reporting that same end. They are in sync, so it is a second or two.
+const LATE_END_MS = 30000;
+// The extension sends a ping every 20 s from every tab that is in a room, so a
+// connection this quiet has missed two and is dead, whatever the network says.
+const STALE_MS = 50 * 1000;
+
+// Ceilings, set by judgement far above what a group of friends does, so one
+// broken or hostile client cannot spend the relay for everyone else. Whoever
+// meets one is told which.
+const MAX_MESSAGE = 32 * 1024;           // characters; the largest honest message is a voice handshake, a few KB
+const MAX_JOIN_TRIES = 5;                // wrong codes per connection; the extension opens a new one per try
+const MAX_MEMBERS = 50;                  // people in one room
+const MAX_ROOMS_PER_ADDRESS = 30;        // rooms opened from one address...
+const ROOMS_WINDOW_MS = 10 * 60 * 1000;  // ...in this long. A hostel or an office shares one address
+// Messages a second: 25, or 100 for voice handshakes, which come in bursts (about
+// ten for each person already talking) and go to one person instead of the room.
+const BUDGET = 100;
+const costOf = (msg) => (msg && msg.type === "syncSignal" ? 1 : 4);
+
+// What counts as one address. An IPv6 home has a whole /64 to itself.
+function addressKey(ip) {
+  if (!ip || !ip.includes(":")) return ip || "unknown";
+  const [head, tail] = ip.split("::");
+  const groups = head ? head.split(":") : [];
+  const rest = tail ? tail.split(":") : [];
+  while (tail !== undefined && groups.length + rest.length < 8) groups.push("0");
+  return [...groups, ...rest].slice(0, 4).join(":");
+}
 // How long a room nobody is in is kept before it is deleted. A host alone in a
 // room is the normal state while a friend installs the extension, and a wifi
 // blip empties the room for a moment: deleting it at once turned both into
@@ -43,9 +78,15 @@ function labelFor(url) {
   }
 }
 
+// "Lock controls": what plays, and what plays next, is the host's to decide.
+// Guests still report arriving, buffering and being ready; those are answers to
+// what the host put on, not changes to it.
+const lockedFor = (sr, m) => sr.locked && m.id !== sr.hostId;
+
 function transportTime(sr) {
   const s = sr.state;
-  return s.paused ? s.time : s.time + ((Date.now() - s.at) / 1000) * (s.rate || 1);
+  // `at` lies ahead during the ready countdown: the clock has not started yet
+  return s.paused ? s.time : s.time + (Math.max(0, Date.now() - s.at) / 1000) * (s.rate || 1);
 }
 
 // A member holds the room if their player is buffering, or if the room has
@@ -63,6 +104,16 @@ function holdingNames(sr) {
   return Object.values(sr.membersMeta).filter((m) => isHolding(m, sr)).map((m) => m.name);
 }
 
+// The same item played twice in a row: every player reports the end of the first
+// play, a moment apart, and the key cannot tell those reports from the end of
+// the second. So each player's first report soon after counts as the end that
+// was already dealt with; a second one from the same player is a new end.
+function lateEnding(sr, m) {
+  const e = sr.ended;
+  return !!e && !!sr.content && e.key === sr.content.key
+    && Date.now() - e.at < LATE_END_MS && !e.by.includes(m.id);
+}
+
 // "Wait for me": while anyone holds, the room pauses, and it resumes by
 // itself once everyone is ready again.
 function applyHolds(sr) {
@@ -72,8 +123,11 @@ function applyHolds(sr) {
     sr.heldPlaying = true;
     sr.lastAction = { name: holdingNames(sr)[0] || "someone", action: "buffering", at: Date.now() };
   } else if (!holding && sr.heldPlaying) {
-    sr.state = { paused: false, time: sr.state.time, at: Date.now(), rate: sr.state.rate || 1 };
     sr.heldPlaying = false;
+    // Someone may have pressed play while the room was held. The clock is running
+    // then, and starting it again from where it last stood would throw everyone back.
+    if (!sr.state.paused) return;
+    sr.state = { paused: false, time: sr.state.time, at: Date.now(), rate: sr.state.rate || 1 };
     sr.lastAction = { name: "everyone", action: "back in sync", at: Date.now() };
   }
 }
@@ -82,12 +136,12 @@ function applyHolds(sr) {
 // Structured, queryable operational logging. JSON on one line so the
 // dashboard indexes the fields and they can be filtered on.
 //
-// Deliberately counts and room codes only: never a title, URL, display name,
-// or chat message. The privacy policy this ships under says nothing is
-// tracked outside an active room, and the Web Store disclosure says the same;
-// logging what people actually watch would make both untrue. Everything here
-// answers "is the relay healthy and is anyone using it", which needs no
-// personal data at all.
+// Counts only: never a room code (whoever has one can walk in), title, URL,
+// name, address or chat message. extension/PRIVACY.md lists what is logged, so a
+// new field here means a new line there. Everything here answers "is the relay
+// healthy and is anyone using it", which needs no personal data at all.
+// wrangler.jsonc turns off Cloudflare's own line per request, which would hold
+// the visitor's IP address and the room link.
 const STORE_URL = "https://chromewebstore.google.com/detail/hcpjipoofgpnenpfjddkkodbobehonlb";
 
 const ev = (evt, fields = {}) => {
@@ -100,19 +154,19 @@ export class SyncRelay extends DurableObject {
     this.cache = new Map();       // code -> sr, lazily loaded from storage
     this.graceTimers = new Map(); // code -> Timeout (arrival grace)
     this.coalesce = new Map();    // code -> Timeout (position-ping broadcast coalescing)
+    // Addresses are only ever here, in memory: never stored, logged or sent on.
+    this.addresses = new WeakMap(); // ws -> address, until that connection is in a room
+    this.opened = new Map();        // address -> { since, rooms }, cleared by the alarm too
     // No setWebSocketAutoResponse here: the app-level {type:"ping",t} the
     // client sends is answered with a LIVE Date.now() for clock-offset
     // calculation (see webSocketMessage below) — auto-response only replies
     // with a fixed, pre-registered string, so it can't serve a timestamp
     // computed at reply time and doesn't fit this message.
     //
-    // server.js also runs a separate, lower-level 30s ws.ping()/isAlive
-    // sweep to reap dead sockets — a workaround for plain Node `ws` behind a
-    // raw TCP connection, where a half-open socket can sit unnoticed.
-    // Deliberately not ported: Cloudflare's own edge already tears down
-    // genuinely dead connections and fires webSocketClose/webSocketError,
-    // so the same failure mode this sweep exists for is handled a layer
-    // lower here.
+    // Dead connections: Cloudflare reports a close it sees, but a laptop that
+    // went to sleep or changed wifi closes nothing, and its docs tell apps that
+    // show who is online to use heartbeats with a deadline. The heartbeat is
+    // the ping the extension already sends; dropGhosts() is the deadline.
   }
 
   async fetch(request) {
@@ -122,7 +176,26 @@ export class SyncRelay extends DurableObject {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
+    this.addresses.set(server, addressKey(request.headers.get("CF-Connecting-IP")));
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  forgetOldAddresses() {
+    const now = Date.now();
+    for (const [a, o] of this.opened) if (now - o.since >= ROOMS_WINDOW_MS) this.opened.delete(a);
+  }
+
+  // Counts a new room against the address asking for it; false when it has had
+  // its share. The count is lost when the relay sleeps, which needs ten quiet
+  // seconds from everyone, so it slows abuse down and is not a hard wall.
+  mayOpenRoom(ws) {
+    this.forgetOldAddresses();
+    const address = this.addresses.get(ws) || "unknown";
+    const o = this.opened.get(address) || { since: Date.now(), rooms: 0 };
+    if (o.rooms >= MAX_ROOMS_PER_ADDRESS) return false;
+    o.rooms++;
+    this.opened.set(address, o);
+    return true;
   }
 
   // Live counts, not stored ones: derived straight from currently-open
@@ -134,7 +207,7 @@ export class SyncRelay extends DurableObject {
     let users = 0;
     for (const ws of this.ctx.getWebSockets()) {
       const a = ws.deserializeAttachment();
-      if (!a) continue;
+      if (!a || !a.roomCode) continue;
       users++;
       rooms.add(a.roomCode);
     }
@@ -211,7 +284,7 @@ ${sr
   <a class="cta" href="${STORE_URL}" target="_blank" rel="noopener">Add sync-lis to Chrome</a>
   <p><button class="join" type="button" onclick="location.reload()">Installed? Join now</button></p>
   ${ownLogin ? `<p class="fine">You need your own ${ownLogin} login; each of you plays it in your own browser.</p>` : ""}
-  <p class="fine">Watch YouTube or Netflix, or listen to Spotify, together. Only a shared clock goes between you, never your video, audio or screen.</p>
+  <p class="fine">Watch YouTube or Netflix, or listen to Spotify, together. The room shares what is on, the time in it and your chat, never your video or screen.</p>
 </div>
 <div id="have">
   <p>Joining you now. If nothing happens, open sync-lis and enter the code above.</p>
@@ -259,28 +332,74 @@ ${sr
     sr.countdownAt = null;
     sr.emptyAt = now;
     await this.saveRoom(sr);
-    ev("room_held", { code: sr.code });
+    ev("room_held");
     // one alarm serves every held room; only move it earlier, never later
     const due = now + EMPTY_ROOM_TTL_MS;
     const cur = await this.ctx.storage.getAlarm();
     if (cur == null || cur > due) await this.ctx.storage.setAlarm(due);
   }
 
-  // Deletes held rooms whose time is up and re-arms for the next one.
+  // Someone is out of the room, whether they closed the tab or went silent.
+  async memberGone(sr, me, wsCode, clean) {
+    delete sr.membersMeta[me.id];
+    const left = Object.values(sr.membersMeta);
+    // wasClean separates "closed the tab" from "the connection died", which is
+    // the difference between normal churn and a bug worth chasing
+    ev("member_left", { wsCode, clean, remaining: left.length });
+    if (!left.length) return this.holdEmptyRoom(sr);
+    // host left: pass it on, and never leave the room stuck locked. If the host
+    // reconnected before the old connection was given up, they are in here under
+    // the same name with a later id, and the role is still theirs.
+    if (sr.hostId === me.id) {
+      sr.hostId = (left.find((m) => m.name === me.name && m.id > me.id) || left[0]).id;
+      sr.locked = false;
+    }
+    sr.lastAction = { name: me.name, action: "left", at: Date.now() };
+    await this.said(sr, `${me.name} left`);
+    applyHolds(sr); // their hold leaves with them
+    await this.syncBroadcast(sr);
+  }
+
+  // Take out members whose connection is gone or has been silent too long. Runs
+  // when someone joins, when anyone in the room pings, and from the alarm.
+  // `joining` is a member being added right now, whose socket is not tagged yet.
+  async dropGhosts(sr, joining = null) {
+    const now = Date.now();
+    const live = new Set([joining]);
+    for (const ws of this.socketsInRoom(sr.code)) {
+      const att = ws.deserializeAttachment();
+      if (att.seen && now - att.seen > STALE_MS) {
+        // untag it first, so its close is not handled as a second departure. If
+        // someone is there after all, their extension sees the close and rejoins.
+        ws.serializeAttachment(null);
+        try { ws.close(4000, "no sign of life"); } catch {}
+        continue;
+      }
+      // tagged by a version of this relay that did not note the time
+      if (!att.seen) ws.serializeAttachment({ ...att, seen: now });
+      live.add(att.memberId);
+    }
+    for (const m of Object.values(sr.membersMeta)) {
+      if (!live.has(m.id)) await this.memberGone(sr, m, 0, false);
+    }
+  }
+
+  // Looks at every room at least once per EMPTY_ROOM_TTL_MS while there are any:
+  // puts a room whose last connection vanished silently on hold, deletes held
+  // rooms whose time is up, and re-arms. Without it a room could be kept forever.
   async alarm() {
     const now = Date.now();
-    let next = null;
+    this.forgetOldAddresses();
+    let next = this.opened.size ? now + ROOMS_WINDOW_MS : null;
     const rooms = await this.ctx.storage.list({ prefix: "room:" });
-    for (const [, sr] of rooms) {
-      if (!sr.emptyAt) continue;
-      const due = sr.emptyAt + EMPTY_ROOM_TTL_MS;
+    for (const { code } of rooms.values()) {
+      const sr = await this.getRoom(code);
+      if (!sr) continue;
+      if (!sr.emptyAt) await this.dropGhosts(sr);
+      const due = (sr.emptyAt || now) + EMPTY_ROOM_TTL_MS;
       if (due <= now) {
-        // someone may have come back since the room was read
-        const cur = await this.getRoom(sr.code);
-        if (cur && cur.emptyAt && Object.keys(cur.membersMeta).length === 0) {
-          ev("room_expired", { code: sr.code });
-          await this.deleteRoom(sr.code);
-        }
+        ev("room_expired");
+        await this.deleteRoom(code);
       } else if (next == null || due < next) {
         next = due;
       }
@@ -324,10 +443,11 @@ ${sr
     await this.syncSend(sr, { type: "syncSaid", text, at: Date.now() });
   }
 
-  async syncBroadcast(sr) {
+  // `save` is false only where nothing worth keeping has changed.
+  async syncBroadcast(sr, save = true) {
     clearTimeout(this.coalesce.get(sr.code));
     this.coalesce.delete(sr.code);
-    await this.saveRoom(sr);
+    if (save) await this.saveRoom(sr);
     const members = Object.values(sr.membersMeta).map((m) => ({
       id: m.id, name: m.name, avatar: m.avatar,
       holding: m.holding, ready: m.ready, pos: m.pos,
@@ -341,10 +461,17 @@ ${sr
     });
   }
 
+  // Say why nothing happened, and send the room's state straight back so that
+  // person's player and tab return to it now instead of drifting.
+  async refuseLocked(ws, sr) {
+    try { ws.send(JSON.stringify({ type: "syncNote", text: "Controls are locked by the host." })); } catch {}
+    return this.syncBroadcast(sr, false);
+  }
+
   // position pings shouldn't cost a broadcast each; coalesce them
   syncBroadcastSoon(sr) {
     if (this.coalesce.has(sr.code)) return;
-    this.coalesce.set(sr.code, setTimeout(() => { this.syncBroadcast(sr).catch(() => {}); }, 2000));
+    this.coalesce.set(sr.code, setTimeout(() => { this.syncBroadcast(sr, false).catch(() => {}); }, 2000));
   }
 
   // the grace period expiring has to wake the room by itself
@@ -354,13 +481,15 @@ ${sr
     this.graceTimers.set(sr.code, setTimeout(async () => {
       const cur = await this.getRoom(code);
       if (!cur) return;
+      const { state, heldPlaying } = cur;
       applyHolds(cur);
-      await this.syncBroadcast(cur);
+      await this.syncBroadcast(cur, cur.state !== state || cur.heldPlaying !== heldPlaying);
     }, ARRIVAL_GRACE_MS + 200));
   }
 
   // Move the room onto the next thing in the running order.
   async playNext(sr, byName) {
+    const prev = sr.content;
     const next = sr.queue.shift();
     if (!next) {
       sr.content = null;
@@ -369,15 +498,20 @@ ${sr
       await this.said(sr, "that was the last one");
       return this.syncBroadcast(sr);
     }
-    sr.content = { key: next.key || null, url: next.url, title: next.title, kind: next.kind || "generic" };
+    // The same item again: the tabs are on that page already, so no player will
+    // report landing on it. Its name is known, and whoever had it on still has.
+    const again = !!prev && !!prev.key && (next.key ? next.key === prev.key : next.url === prev.url);
+    sr.content = again ? { ...prev, title: prev.title || next.title }
+      : { key: next.key || null, url: next.url, title: next.title, kind: next.kind || "generic" };
     sr.contentAt = Date.now();
     this.armArrivalGrace(sr);
-    for (const m of Object.values(sr.membersMeta)) m.arrivedKey = null;
+    if (!again) for (const m of Object.values(sr.membersMeta)) m.arrivedKey = null;
     sr.state = { paused: true, time: 0, at: Date.now(), rate: sr.state.rate || 1 };
     sr.heldPlaying = true;
+    if (again) applyHolds(sr);   // everyone may be there already, and then it starts now
     await this.syncSend(sr, {
       type: "syncNarrate",
-      text: `${next.title} — ${next.byName}'s pick${byName ? `, skipped by ${byName}` : ""}`,
+      text: `${sr.content.title} — ${next.byName}'s pick${byName ? `, skipped by ${byName}` : ""}`,
     });
     await this.syncBroadcast(sr);
   }
@@ -385,19 +519,47 @@ ${sr
   // ---------- websocket lifecycle ----------
 
   async webSocketMessage(ws, raw) {
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
+    const now = Date.now();
+    const tooBig = (typeof raw === "string" ? raw.length : raw.byteLength) > MAX_MESSAGE;
+    let msg = null;
+    if (!tooBig) try { msg = JSON.parse(raw); } catch {}
+
+    // What this connection is, kept on the socket so it survives hibernation:
+    // roomCode and memberId once it has joined, when it last spoke, its budget.
+    let att = { ...ws.deserializeAttachment(), seen: now };
+
+    // token-bucket rate limit: a hot-looping client gets dropped messages, not a
+    // broadcast storm amplified to the whole room. Computed from elapsed time
+    // rather than server.js's per-connection setInterval, since a per-socket JS
+    // interval wouldn't survive hibernation either.
+    if (!(now - att.bucketAt < 1000)) { att.bucket = BUDGET; att.bucketAt = now; }
+    const before = att.bucket;
+    att.bucket -= costOf(msg);
+    ws.serializeAttachment(att);
+    // the panel shows a syncNote; before joining, the popup only shows a syncError
+    const refuse = (text) => ws.send(JSON.stringify({ type: att.roomCode ? "syncNote" : "syncError", text }));
+    if (att.bucket < 0) {
+      if (before >= 0) refuse("You are sending too fast, so some of that did not go out.");   // once a second at most
+      return;
+    }
+    if (tooBig) return refuse("That message is too big, so it did not go out.");
+    if (!msg || typeof msg !== "object") return;
 
     if (msg.type === "ping") {
-      return ws.send(JSON.stringify({ type: "pong", t: msg.t, now: Date.now() }));
+      ws.send(JSON.stringify({ type: "pong", t: msg.t, now }));
+      const sr = att.roomCode && await this.getRoom(att.roomCode);
+      if (sr) await this.dropGhosts(sr);
+      return;
     }
 
-    let att = ws.deserializeAttachment();
-
     if (msg.type === "syncCreate" || msg.type === "syncJoin") {
-      if (att) return; // this socket already joined a room
+      if (att.roomCode) return; // this socket already joined a room
       let sr;
       if (msg.type === "syncCreate") {
+        if (!this.mayOpenRoom(ws)) {
+          ev("rooms_capped");
+          return refuse("Too many new rooms from your network just now. Wait ten minutes and try again.");
+        }
         sr = {
           code: await this.makeCode(),
           nextMemberId: 1,
@@ -412,14 +574,22 @@ ${sr
           heldPlaying: false,
           lastAction: null,
           countdownAt: null,
-          endedKey: null,
+          ended: null,       // the last end acted on: { key, at, by: [member ids] }
           contentAt: null,
         };
       } else {
         sr = await this.getRoom(String(msg.code || "").toUpperCase().trim());
         if (!sr) {
-          ev("join_missed", { code: String(msg.code || "").toUpperCase().trim().slice(0, 5) });
-          return ws.send(JSON.stringify({ type: "syncError", text: "No session with that code." }));
+          ev("join_missed");
+          att.tries = (att.tries || 0) + 1;
+          ws.serializeAttachment(att);
+          if (att.tries < MAX_JOIN_TRIES) return refuse("No session with that code.");
+          refuse("Too many wrong codes. Check the code with your friend and try again.");
+          return ws.close(4001, "too many wrong codes");
+        }
+        if (Object.keys(sr.membersMeta).length >= MAX_MEMBERS) await this.dropGhosts(sr);
+        if (Object.keys(sr.membersMeta).length >= MAX_MEMBERS) {
+          return refuse(`This room is full (${MAX_MEMBERS} people).`);
         }
       }
       delete sr.emptyAt;
@@ -433,16 +603,20 @@ ${sr
       };
       sr.membersMeta[memberId] = me;
       if (!sr.hostId) sr.hostId = memberId;
-      att = { roomCode: sr.code, memberId };
+      // before this socket is tagged, so the first thing it hears is its welcome
+      await this.dropGhosts(sr, memberId);
+      att = { ...att, roomCode: sr.code, memberId };
       ws.serializeAttachment(att);
       await this.saveRoom(sr);
+      if ((await this.ctx.storage.getAlarm()) == null) await this.ctx.storage.setAlarm(Date.now() + EMPTY_ROOM_TTL_MS);
       ws.send(JSON.stringify({
         type: "syncJoined", code: sr.code, now: Date.now(),
         content: sr.content, state: sr.state, meId: memberId,
         history: sr.history,
       }));
+      this.addresses.delete(ws);   // only a new room is counted against it
       ev(msg.type === "syncCreate" ? "room_created" : "room_joined", {
-        code: sr.code, members: Object.keys(sr.membersMeta).length,
+        members: Object.keys(sr.membersMeta).length,
       });
       sr.lastAction = { name: me.name, action: "joined", at: Date.now() };
       await this.said(sr, `${me.name} joined`);
@@ -450,22 +624,7 @@ ${sr
       return;
     }
 
-    if (!att) return; // everything below requires an already-joined room
-
-    // token-bucket rate limit: a hot-looping client gets dropped messages,
-    // not a broadcast storm amplified to the whole room. Computed from
-    // elapsed time rather than server.js's per-connection setInterval,
-    // since a per-socket JS interval wouldn't survive hibernation either.
-    const now = Date.now();
-    let bucket = att.bucket ?? 25;
-    let bucketAt = att.bucketAt ?? now;
-    if (now - bucketAt >= 1000) { bucket = 25; bucketAt = now; }
-    if (--bucket < 0) {
-      ws.serializeAttachment({ ...att, bucket, bucketAt });
-      return;
-    }
-    att = { ...att, bucket, bucketAt };
-    ws.serializeAttachment(att);
+    if (!att.roomCode) return; // everything below requires an already-joined room
 
     const sr = await this.getRoom(att.roomCode);
     if (!sr) return;
@@ -483,7 +642,6 @@ ${sr
       case "syncPos": {
         const t = Number(msg.time);
         if (isFinite(t)) me.pos = Math.round(t * 10) / 10;
-        await this.saveRoom(sr); // deferred broadcast below must not lose this to hibernation
         return this.syncBroadcastSoon(sr);
       }
       // who you are is changeable after joining: people arrive through a
@@ -516,6 +674,7 @@ ${sr
       }
       // ---- the jam: a shared running order ----
       case "syncQueueAdd": {
+        if (lockedFor(sr, me)) return this.refuseLocked(ws, sr);
         const url = String(msg.url || "").trim().slice(0, 500);
         if (!/^https?:\/\//.test(url)) {
           return ws.send(JSON.stringify({ type: "syncNote", text: "that doesn't look like a link" }));
@@ -539,6 +698,7 @@ ${sr
         return this.syncBroadcast(sr);
       }
       case "syncQueueRemove": {
+        if (lockedFor(sr, me)) return this.refuseLocked(ws, sr);
         const i = sr.queue.findIndex((q) => q.id === msg.id);
         if (i === -1) return;
         // your own picks are yours to pull; anyone can prune once it is theirs
@@ -547,18 +707,17 @@ ${sr
         return this.syncBroadcast(sr);
       }
       case "syncQueueNext": {
-        if (sr.locked && me.id !== sr.hostId) {
-          ws.send(JSON.stringify({ type: "syncNote", text: "controls are locked by the host" }));
-          return this.syncBroadcast(sr);
-        }
+        if (lockedFor(sr, me)) return this.refuseLocked(ws, sr);
         return this.playNext(sr, me.name);
       }
       // whoever's player reaches the end moves the room along
       case "syncEnded": {
         const key = String(msg.key || "");
         if (!sr.content || key !== sr.content.key) return;
-        if (sr.endedKey === key) return;
-        sr.endedKey = key;
+        // no note: a player sends this by itself, nobody pressed anything
+        if (lockedFor(sr, me)) return;
+        if (lateEnding(sr, me)) { sr.ended.by.push(me.id); return; }
+        sr.ended = { key, at: Date.now(), by: [me.id] };
         return this.playNext(sr);
       }
       case "syncAway": {
@@ -604,7 +763,8 @@ ${sr
       }
       // Ready check: nobody starts alone. When everyone's in, the room
       // schedules the play for a moment in the future so all sides begin on
-      // the same wall-clock tick.
+      // the same wall-clock tick. Not a way around the lock: it takes everyone,
+      // so the host has to have pressed it too.
       case "syncReady": {
         me.ready = !!msg.ready;
         const all = Object.values(sr.membersMeta);
@@ -652,13 +812,16 @@ ${sr
             changed = true;
           }
           const real = String(msg.title || "").slice(0, 200);
-          if (real && real !== sr.content.title && !/^https?:\/\/| · /.test(real)) {
+          if (real && real !== sr.content.title && !lockedFor(sr, me) && !/^https?:\/\/| · /.test(real)) {
             sr.content.title = real;
             changed = true;
           }
           if (changed) return this.syncBroadcast(sr);
           return; // nothing changed: nothing to persist or announce
         }
+
+        // anything else would put the room on a different video
+        if (lockedFor(sr, me)) return this.refuseLocked(ws, sr);
 
         const title = String(msg.title || "").slice(0, 200);
         sr.content = { key, url, title, kind: String(msg.kind || "generic").slice(0, 16) };
@@ -679,10 +842,10 @@ ${sr
         // the room has already moved on (see server.js's identical guard).
         const wantKey = sr.content && sr.content.key;
         if (wantKey && msg.key && msg.key !== wantKey) return;
-        if (sr.locked && me.id !== sr.hostId) {
-          ws.send(JSON.stringify({ type: "syncNote", text: "Controls are locked by the host." }));
-          return this.syncBroadcast(sr);
-        }
+        if (lockedFor(sr, me)) return this.refuseLocked(ws, sr);
+        // a player pauses itself as it ends; if the item has started over since,
+        // that pause belongs to the play that is finished
+        if (msg.action === "pause" && lateEnding(sr, me) && t > transportTime(sr) + 5) return;
         if (msg.action === "pause") sr.heldPlaying = false;
         const rate = sr.state.rate || 1;
         if (msg.action === "play") sr.state = { paused: false, time: t, at: Date.now(), rate };
@@ -711,30 +874,11 @@ ${sr
     // (no-status / abnormal closure) — which aborted this handler before it
     // ever reached the room cleanup below.
     const att = ws.deserializeAttachment();
-    if (!att) return;
+    if (!att || !att.roomCode) return;
     const sr = await this.getRoom(att.roomCode);
     if (!sr) return;
     const me = sr.membersMeta[att.memberId];
-    if (!me) return;
-    delete sr.membersMeta[att.memberId];
-    // wasClean separates "closed the tab" from "the connection died", which is
-    // the difference between normal churn and a bug worth chasing
-    ev("member_left", {
-      code: sr.code, wsCode: code, clean: !!wasClean,
-      remaining: Object.keys(sr.membersMeta).length,
-    });
-    if (Object.keys(sr.membersMeta).length === 0) {
-      return this.holdEmptyRoom(sr);
-    }
-    // host left: pass it on, and never leave the room stuck locked
-    if (sr.hostId === att.memberId) {
-      sr.hostId = Number(Object.keys(sr.membersMeta)[0]);
-      sr.locked = false;
-    }
-    sr.lastAction = { name: me.name, action: "left", at: Date.now() };
-    await this.said(sr, `${me.name} left`);
-    applyHolds(sr); // their hold leaves with them
-    await this.syncBroadcast(sr);
+    if (me) await this.memberGone(sr, me, code, !!wasClean);
   }
 
   async webSocketError(ws) {

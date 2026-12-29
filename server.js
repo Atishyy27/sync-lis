@@ -497,6 +497,7 @@ function labelFor(url) {
 
 // Move the room onto the next thing in the running order.
 function playNext(sr, byName) {
+  const prev = sr.content;
   const next = sr.queue.shift();
   if (!next) {
     // nothing left: stop, rather than leaving the finished track sitting there
@@ -507,15 +508,20 @@ function playNext(sr, byName) {
     return syncBroadcast(sr);
   }
   // key stays null until a player tells us what the page calls itself
-  sr.content = { key: next.key || null, url: next.url, title: next.title, kind: next.kind || "generic" };
+  // The same item again: the tabs are on that page already, so no player will
+  // report landing on it. Its name is known, and whoever had it on still has.
+  const again = !!prev && !!prev.key && (next.key ? next.key === prev.key : next.url === prev.url);
+  sr.content = again ? { ...prev, title: prev.title || next.title }
+    : { key: next.key || null, url: next.url, title: next.title, kind: next.kind || "generic" };
   sr.contentAt = Date.now();
   armArrivalGrace(sr);
-  for (const m of sr.members.values()) m.arrivedKey = null;
+  if (!again) for (const m of sr.members.values()) m.arrivedKey = null;
   sr.state = { paused: true, time: 0, at: Date.now(), rate: sr.state.rate || 1 };
   sr.heldPlaying = true; // start together once everyone has landed on it
+  if (again) applyHolds(sr); // everyone may be there already, and then it starts now
   syncSend(sr, {
     type: "syncNarrate",
-    text: `${next.title} — ${next.byName}'s pick${byName ? `, skipped by ${byName}` : ""}`,
+    text: `${sr.content.title} — ${next.byName}'s pick${byName ? `, skipped by ${byName}` : ""}`,
   });
   syncBroadcast(sr);
 }
@@ -556,6 +562,19 @@ function syncBroadcastSoon(sr) {
 // unbounded: a tab we are not allowed to script never reports arriving, and
 // one of those would freeze the room for everybody, forever.
 const ARRIVAL_GRACE_MS = 20000;
+// How long after one player reports the end of an item the others may still be
+// reporting that same end. They are in sync, so it is a second or two.
+const LATE_END_MS = 30000;
+
+// The same item played twice in a row: every player reports the end of the first
+// play, a moment apart, and the key cannot tell those reports from the end of
+// the second. So each player's first report soon after counts as the end that
+// was already dealt with; a second one from the same player is a new end.
+function lateEnding(sr, m) {
+  const e = sr.ended;
+  return !!e && !!sr.content && e.key === sr.content.key
+    && Date.now() - e.at < LATE_END_MS && !e.by.includes(m.id);
+}
 
 function isHolding(m, sr) {
   if (m.holding) return true;
@@ -586,8 +605,11 @@ function applyHolds(sr) {
     sr.heldPlaying = true;
     sr.lastAction = { name: holdingNames(sr)[0] || "someone", action: "buffering", at: Date.now() };
   } else if (!holding && sr.heldPlaying) {
-    sr.state = { paused: false, time: sr.state.time, at: Date.now(), rate: sr.state.rate || 1 };
     sr.heldPlaying = false;
+    // Someone may have pressed play while the room was held. The clock is running
+    // then, and starting it again from where it last stood would throw everyone back.
+    if (!sr.state.paused) return;
+    sr.state = { paused: false, time: sr.state.time, at: Date.now(), rate: sr.state.rate || 1 };
     sr.lastAction = { name: "everyone", action: "back in sync", at: Date.now() };
   }
 }
@@ -596,9 +618,22 @@ function holdingNames(sr) {
   return [...sr.members.values()].filter((m) => isHolding(m, sr)).map((m) => m.name);
 }
 
+// "Lock controls": what plays, and what plays next, is the host's to decide.
+// Guests still report arriving, buffering and being ready; those are answers to
+// what the host put on, not changes to it.
+const lockedFor = (sr, m) => sr.locked && m.id !== sr.hostId;
+
+// Say why nothing happened, and send the room's state straight back so that
+// person's player and tab return to it now instead of drifting.
+function refuseLocked(ws, sr) {
+  ws.send(JSON.stringify({ type: "syncNote", text: "Controls are locked by the host." }));
+  return syncBroadcast(sr);
+}
+
 function transportTime(sr) {
   const s = sr.state;
-  return s.paused ? s.time : s.time + ((Date.now() - s.at) / 1000) * (s.rate || 1);
+  // `at` lies ahead during the ready countdown: the clock has not started yet
+  return s.paused ? s.time : s.time + (Math.max(0, Date.now() - s.at) / 1000) * (s.rate || 1);
 }
 
 // How long a room nobody is in is kept, so a wifi blip or a friend still
@@ -766,6 +801,7 @@ wss.on("connection", (ws) => {
         }
         // ---- the jam: a shared running order ----
         case "syncQueueAdd": {
+          if (lockedFor(sr, me)) return refuseLocked(ws, sr);
           const url = String(msg.url || "").trim().slice(0, 500);
           if (!/^https?:\/\//.test(url)) {
             return ws.send(JSON.stringify({ type: "syncNote", text: "that doesn't look like a link" }));
@@ -789,6 +825,7 @@ wss.on("connection", (ws) => {
           return syncBroadcast(sr);
         }
         case "syncQueueRemove": {
+          if (lockedFor(sr, me)) return refuseLocked(ws, sr);
           const i = sr.queue.findIndex((q) => q.id === msg.id);
           if (i === -1) return;
           // your own picks are yours to pull; anyone can prune once it is theirs
@@ -797,20 +834,18 @@ wss.on("connection", (ws) => {
           return syncBroadcast(sr);
         }
         case "syncQueueNext": {
-          if (sr.locked && me.id !== sr.hostId) {
-            ws.send(JSON.stringify({ type: "syncNote", text: "controls are locked by the host" }));
-            return syncBroadcast(sr);
-          }
+          if (lockedFor(sr, me)) return refuseLocked(ws, sr);
           return playNext(sr, me.name);
         }
         // whoever's player reaches the end moves the room along
         case "syncEnded": {
           const key = String(msg.key || "");
           if (!sr.content || key !== sr.content.key) return;
-          // Everyone's player finishes, so ignore repeats of the SAME track.
-          // A time window would also swallow the next track's honest ending.
-          if (sr.endedKey === key) return;
-          sr.endedKey = key;
+          // no note: a player sends this by itself, nobody pressed anything
+          if (lockedFor(sr, me)) return;
+          // Everyone's player finishes, so one end is acted on once.
+          if (lateEnding(sr, me)) { sr.ended.by.push(me.id); return; }
+          sr.ended = { key, at: Date.now(), by: [me.id] };
           return playNext(sr);
         }
         case "syncAway": {
@@ -857,7 +892,8 @@ wss.on("connection", (ws) => {
         }
         // Ready check: nobody starts alone. When everyone's in, the server
         // schedules the play for a moment in the future so all sides begin
-        // on the same wall-clock tick.
+        // on the same wall-clock tick. Not a way around the lock: it takes
+        // everyone, so the host has to have pressed it too.
         case "syncReady": {
           me.ready = !!msg.ready;
           const all = [...sr.members.values()];
@@ -905,13 +941,16 @@ wss.on("connection", (ws) => {
         // a queued link only had a guess at its name; the player knows the real
         // one, so the first person to land on it fills it in for everyone
         const real = String(msg.title || "").slice(0, 200);
-        if (real && real !== syncRoom.content.title && !/^https?:\/\/| · /.test(real)) {
+        if (real && real !== syncRoom.content.title && !lockedFor(syncRoom, syncMe) && !/^https?:\/\/| · /.test(real)) {
           syncRoom.content.title = real;
           changed = true;
         }
         if (changed) syncBroadcast(syncRoom);
         return;
       }
+
+      // anything else would put the room on a different video
+      if (lockedFor(syncRoom, syncMe)) return refuseLocked(ws, syncRoom);
 
       const title = String(msg.title || "").slice(0, 200);
       syncRoom.content = { key, url, title, kind: String(msg.kind || "generic").slice(0, 16) };
@@ -941,12 +980,10 @@ wss.on("connection", (ws) => {
       // trusting a caller-supplied timestamp against content we can't verify.
       const wantKey = syncRoom.content && syncRoom.content.key;
       if (wantKey && msg.key && msg.key !== wantKey) return;
-      if (syncRoom.locked && syncMe.id !== syncRoom.hostId) {
-        ws.send(JSON.stringify({ type: "syncNote", text: "Controls are locked by the host." }));
-        // send the truth straight back so their player snaps into line now,
-        // instead of drifting for a couple of seconds before being corrected
-        return syncBroadcast(syncRoom);
-      }
+      if (lockedFor(syncRoom, syncMe)) return refuseLocked(ws, syncRoom);
+      // a player pauses itself as it ends; if the item has started over since,
+      // that pause belongs to the play that is finished
+      if (msg.action === "pause" && lateEnding(syncRoom, syncMe) && t > transportTime(syncRoom) + 5) return;
       // someone deliberately pausing overrides an in-progress buffering hold
       if (msg.action === "pause") syncRoom.heldPlaying = false;
       const rate = syncRoom.state.rate || 1;
@@ -1097,9 +1134,12 @@ wss.on("connection", (ws) => {
       if (syncRoom.members.size === 0) {
         holdEmptyRoom(syncRoom);
       } else {
-        // host left: pass it on, and never leave the room stuck locked
+        // host left: pass it on, and never leave the room stuck locked. If the
+        // host reconnected before this connection was given up, they are in here
+        // under the same name with a later id, and the role is still theirs.
         if (syncRoom.hostId === syncMe.id) {
-          syncRoom.hostId = syncRoom.members.keys().next().value;
+          const left = [...syncRoom.members.values()];
+          syncRoom.hostId = (left.find((m) => m.name === syncMe.name && m.id > syncMe.id) || left[0]).id;
           syncRoom.locked = false;
         }
         syncRoom.lastAction = { name: syncMe.name, action: "left", at: Date.now() };
