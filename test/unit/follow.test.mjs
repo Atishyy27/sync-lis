@@ -123,3 +123,31 @@ test("if the relay never takes it, the tab goes back to the room after three sec
   await w.roomIs(NETFLIX);
   assert.deepEqual(w.sentTo(), [NETFLIX.url]);
 });
+
+test("the page a joining tab is taken off cannot pull the room back to it", async (t) => {
+  const w = await inRoom(t, SONG.url);
+  const sent = [];
+  const send = w.s.ws.send.bind(w.s.ws);
+  w.s.ws.send = (m) => { sent.push(JSON.parse(m)); send(m); };
+  await w.roomIs(NETFLIX);
+  assert.deepEqual(w.sentTo(), [NETFLIX.url]);
+  w.agent.handle({ type: "content", ...SONG, time: 12 });     // the old page, on its way out
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(sent.some((m) => m.type === "syncContent"), false, "the room is not told about the old page");
+  w.tab.url = NETFLIX.url;
+  w.agent.handle({ type: "content", ...NETFLIX, time: 0 });   // the new page, arrived
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(sent.filter((m) => m.type === "syncContent").map((m) => m.key).join(), NETFLIX.key);
+});
+
+test("putting something on is still passed along once the move is over", async (t) => {
+  const w = await inRoom(t, SONG.url);
+  const sent = [];
+  const send = w.s.ws.send.bind(w.s.ws);
+  w.s.ws.send = (m) => { sent.push(JSON.parse(m)); send(m); };
+  await w.roomIs(NETFLIX);
+  w.sw.advance(6000);
+  w.agent.handle({ type: "content", ...SONG, time: 12 });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(sent.filter((m) => m.type === "syncContent").map((m) => m.key).join(), SONG.key);
+});

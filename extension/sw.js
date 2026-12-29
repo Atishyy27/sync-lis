@@ -243,7 +243,8 @@ function rejoinLater(tabId, s, server, name) {
   const stop = () => clearInterval(keepAwake);
   const tryOnce = async () => {
     if (left()) return stop();
-    const again = await startSession(tabId, server, name, { type: "syncJoin", code: s.code, name }, () => !left());
+    // s.name, not the name this began with: it can be changed in the panel
+    const again = await startSession(tabId, server, s.name, { type: "syncJoin", code: s.code, name: s.name }, () => !left());
     const s2 = sessions.get(tabId);
     if (!again.error && s2 && s2 !== s) {
       stop();
@@ -616,6 +617,15 @@ chrome.runtime.onConnect.addListener((port) => {
       endPorts(s);
       return;
     }
+    // the name someone picked in the room has to come back with them
+    if (m.type === "identity" && m.name) {
+      s.name = String(m.name);
+      remember(tabId, s);
+    }
+    // The page this tab is being taken off can still report what it had on, and
+    // passing that along would pull the whole room back to it.
+    if (m.type === "content" && s.nav && s.nav.from && m.url
+        && Date.now() - s.nav.at < NAV_RETRY_MS && sameUrl(m.url, s.nav.from)) return;
     // what the page has on is worth knowing with the socket down too: the
     // rejoin must not claim to be on something the tab has moved off
     if (m.type === "content" && s.agentKey !== m.key) {

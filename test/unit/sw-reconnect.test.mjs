@@ -159,3 +159,16 @@ test("a rejoin whose agent cannot be injected tells the panel the room ended", a
   const ended = await waitFor(() => agent.got.some((m) => m.type === "ended"), 3000);
   assert.ok(ended, "the panel is not left saying reconnecting");
 });
+
+test("a name changed in the room is the name that comes back after a drop", async (t) => {
+  const { relay, sw, agent } = await start(t);
+  const first = sw.sessions().get(TAB);
+  agent.handle({ type: "identity", name: "Asha", avatar: "" });
+  relay.dropAll();
+  const back = await waitFor(() => {
+    const s = sw.sessions().get(TAB);
+    return s && s !== first && s.ws.readyState === 1 && s.members.length ? s : null;
+  }, 3000);
+  assert.ok(back, "back in the room");
+  assert.equal(back.name, "Asha");
+});

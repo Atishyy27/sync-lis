@@ -78,7 +78,8 @@ https://www.cloudflare.com/privacypolicy/
 
 ## Voice
 
-- The microphone opens only when you turn Voice on. Turn Voice off to close it.
+- The microphone opens only when you turn Voice on. Turning Voice off closes it,
+  and so does leaving the room.
 - Your voice goes straight from your browser to the others' and never through
   the relay. sync-lis does not record it.
 - Because the connection is direct, the people you talk to can find out your IP
