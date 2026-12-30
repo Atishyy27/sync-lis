@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "sync-lis",
+  "name": "sync-lis: Watch YouTube, Netflix & Spotify Together",
   "version": "1.0.4",
-  "description": "Listen to Spotify or watch YouTube and Netflix together, at the same second, from anywhere. Free, with voice. No screen share.",
+  "description": "Watch YouTube, Netflix or Prime Video together, or listen to Spotify together, at the same second. Free, with voice chat.",
   "permissions": [
     "tabs",
     "scripting",

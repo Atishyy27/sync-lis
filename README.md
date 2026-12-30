@@ -1,3 +1,26 @@
+# sync-lis and mehfil
+
+**sync-lis** is a free Chrome extension to watch YouTube, Netflix or Prime Video
+together, or listen to Spotify together, with friends anywhere. Whatever one
+person plays, pauses or skips to, everyone follows at the same second. No screen
+sharing and no account. [Add to Chrome](https://chromewebstore.google.com/detail/hcpjipoofgpnenpfjddkkodbobehonlb)
+(also Brave and Edge). The code is in `extension/`, the relay in `worker/`.
+
+**How do I watch YouTube together with a friend online?** Both install sync-lis.
+One opens a video and starts a room, then sends the link. The friend opens it and
+their tab follows.
+
+**Can we listen to Spotify together without Premium?** sync-lis keeps two Spotify
+web players in step. Each person plays on their own account, so it works with
+whatever Spotify lets that account play.
+
+**Is it a Teleparty alternative?** Yes, for the same job: a watch party in the
+browser. It also does YouTube, Spotify, SoundCloud, JioSaavn, Hotstar and Apple
+Music, has voice chat that goes browser to browser, and pauses everyone while one
+person is buffering.
+
+**Is it free?** Yes, with no premium tier.
+
 # mehfil 🎶
 
 The office jukebox, self-hosted on your own IP. Paste a link — YouTube, Spotify,
